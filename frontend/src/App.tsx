@@ -45,6 +45,7 @@ import {
   saveViewMode,
   type RecentProfile,
 } from './utils/storage';
+import { resolveAuthErrorMessage } from './utils/url';
 
 const PAGE_SIZE = 48;
 
@@ -370,8 +371,9 @@ export function App() {
         setConfig(cfg);
         setAuthenticated(me.authenticated);
 
-        if (authError) {
-          setErrorState({ code: 'AUTH_ERROR', message: authError });
+        const authErrorMessage = resolveAuthErrorMessage(authError);
+        if (authErrorMessage) {
+          setErrorState({ code: 'AUTH_ERROR', message: authErrorMessage });
         } else if (me.authenticated || connected === '1') {
           await loadBacklog({});
         }
@@ -693,7 +695,7 @@ export function App() {
               onRefreshMetacritic={() =>
                 void startMetacriticStream(
                   backlog.games.map((g) => g.app_id),
-                  true,
+                  authenticated,
                 )
               }
               isRefreshing={isStreaming}
@@ -775,7 +777,7 @@ export function App() {
         onClose={() => setDetailAppId(null)}
         onToggleBookmark={toggleBookmark}
         onToggleHidden={toggleHidden}
-        onRefreshSingle={(appId) => void startMetacriticStream([appId], true)}
+        onRefreshSingle={(appId) => void startMetacriticStream([appId], authenticated)}
         onSelectGenre={setSelectedGenre}
       />
 

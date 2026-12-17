@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Gamepad2 } from 'lucide-react';
+import { sanitizeSteamImageUrl } from '../utils/url';
 
 interface GameThumbnailProps {
   src: string;
@@ -17,15 +18,16 @@ export function GameThumbnail({
   showLabelOnFallback = true,
 }: GameThumbnailProps) {
   const [imgError, setImgError] = useState(false);
+  const safeSrc = sanitizeSteamImageUrl(src);
 
   useEffect(() => {
     setImgError(false);
-  }, [src]);
+  }, [safeSrc]);
 
-  if (!imgError && src) {
+  if (!imgError && safeSrc) {
     return (
       <img
-        src={src}
+        src={safeSrc}
         alt={alt}
         loading="lazy"
         onError={() => setImgError(true)}

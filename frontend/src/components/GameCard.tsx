@@ -1,6 +1,7 @@
 import { Bookmark, Clock, ExternalLink, Eye, EyeOff, History, Play } from 'lucide-react';
 import { formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogGame } from '../types';
+import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
 import { ScoreBadge } from './ScoreBadge';
@@ -26,6 +27,8 @@ export function GameCard({
 }: GameCardProps) {
   const playtimeLabel = formatPlaytime(game.playtime_forever, true);
   const lastPlayedLabel = formatLastPlayed(game.last_played_at, game.playtime_forever);
+  const safeStoreUrl = sanitizeSteamStoreUrl(game.store_url);
+  const safeLaunchUrl = sanitizeSteamLaunchUrl(game.launch_url);
 
   const playtimeTone =
     game.playtime_forever === 0
@@ -166,24 +169,28 @@ export function GameCard({
             >
               {isHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
             </button>
-            <a
-              href={game.store_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-slate-300 transition hover:text-sky-300"
-            >
-              <span>상점</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
+            {safeStoreUrl && (
+              <a
+                href={safeStoreUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-slate-300 transition hover:text-sky-300"
+              >
+                <span>상점</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
           </div>
 
-          <a
-            href={game.launch_url}
-            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
-          >
-            <Play className="h-3 w-3 fill-current" />
-            <span>Steam 실행</span>
-          </a>
+          {safeLaunchUrl && (
+            <a
+              href={safeLaunchUrl}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span>Steam 실행</span>
+            </a>
+          )}
         </div>
       </div>
     </article>

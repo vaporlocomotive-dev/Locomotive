@@ -1,5 +1,6 @@
 import { ExternalLink, Loader2 } from 'lucide-react';
 import type { MetacriticStatus } from '../types';
+import { sanitizeMetacriticUrl } from '../utils/url';
 
 interface ScoreBadgeProps {
   score: number | null;
@@ -54,19 +55,21 @@ export function ScoreBadge({ score, url, status, size = 'md' }: ScoreBadgeProps)
     colorClasses = 'bg-amber-400 text-slate-950 shadow-amber-400/25';
   }
 
+  const safeUrl = sanitizeMetacriticUrl(url);
+
   const badge = (
     <span
       className={`inline-flex items-center justify-center gap-1 rounded-lg font-extrabold tracking-tight shadow-lg ${sizeClasses} ${colorClasses}`}
     >
       <span>{score}</span>
-      {url && <ExternalLink className="h-3 w-3 opacity-75" />}
+      {safeUrl && <ExternalLink className="h-3 w-3 opacity-75" />}
     </span>
   );
 
-  if (url) {
+  if (safeUrl) {
     return (
       <a
-        href={url}
+        href={safeUrl}
         target="_blank"
         rel="noopener noreferrer"
         title="Metacritic 리뷰 페이지 열기"

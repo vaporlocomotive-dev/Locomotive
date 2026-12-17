@@ -5,25 +5,97 @@ use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use url::Url;
+use uuid::Uuid;
 
-use crate::error::AppError;
+use crate::config::is_weak_session_secret;
+use crate::db::Db;
+use crate::error::{sanitize_reqwest_error, AppError};
+use crate::steam::read_response_bytes_limited;
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const SESSION_COOKIE_NAME: &str = "steam_backlog_session";
 pub const SESSION_TTL_SECS: i64 = 7 * 86_400;
+pub const OPENID_STATE_COOKIE_NAME: &str = "steam_openid_state";
+pub const OPENID_STATE_TTL_SECS: i64 = 300;
+pub const OPENID_NONCE_WINDOW_SECS: i64 = 300;
 
 const STEAM_OPENID_ENDPOINT: &str = "https://steamcommunity.com/openid/login";
 const OPENID_NS: &str = "http://specs.openid.net/auth/2.0";
 const OPENID_IDENTIFIER_SELECT: &str = "http://specs.openid.net/auth/2.0/identifier_select";
+const MAX_OPENID_VERIFY_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenIdErrorCode {
+    Cancelled,
+    InvalidState,
+    InvalidResponse,
+    ReplayDetected,
+    UpstreamError,
+}
+
+impl OpenIdErrorCode {
+    pub fn as_query_value(self) -> &'static str {
+        match self {
+            OpenIdErrorCode::Cancelled => "cancelled",
+            OpenIdErrorCode::InvalidState => "invalid_state",
+            OpenIdErrorCode::InvalidResponse => "invalid_response",
+            OpenIdErrorCode::ReplayDetected => "replay_detected",
+            OpenIdErrorCode::UpstreamError => "upstream_error",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct OpenIdError {
+    pub code: OpenIdErrorCode,
+    pub detail: String,
+}
+
+impl OpenIdError {
+    fn new(code: OpenIdErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+}
 
 pub fn is_valid_steam_id64(s: &str) -> bool {
     s.len() == 17 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub fn is_valid_openid_state(s: &str) -> bool {
+    (16..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a_bytes.iter().zip(b_bytes.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn generate_openid_state() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
 pub fn create_session_token(steam_id: &str, secret: &str, now: i64) -> Result<String, AppError> {
     if !is_valid_steam_id64(steam_id) {
-        return Err(AppError::BadRequest("유효하지 않은 SteamID64입니다.".to_string()));
+        return Err(AppError::BadRequest(
+            "유효하지 않은 SteamID64입니다.".to_string(),
+        ));
+    }
+    if is_weak_session_secret(secret) {
+        return Err(AppError::Internal(
+            "SESSION_SECRET does not meet minimum strength requirements".to_string(),
+        ));
     }
     let expires_at = now + SESSION_TTL_SECS;
     let payload = format!("{steam_id}.{expires_at}");
@@ -37,6 +109,9 @@ pub fn create_session_token(steam_id: &str, secret: &str, now: i64) -> Result<St
 }
 
 pub fn verify_session_token(token: &str, secret: &str, now: i64) -> Option<String> {
+    if is_weak_session_secret(secret) {
+        return None;
+    }
     let mut parts = token.split('.');
     let steam_id = parts.next()?;
     let expires_str = parts.next()?;
@@ -63,7 +138,8 @@ pub fn verify_session_token(token: &str, secret: &str, now: i64) -> Option<Strin
     Some(steam_id.to_string())
 }
 
-pub fn extract_session_steam_id(headers: &HeaderMap, secret: &str, now: i64) -> Option<String> {
+fn extract_cookie_values(headers: &HeaderMap, cookie_name: &str) -> Vec<String> {
+    let mut values = Vec::new();
     for header_value in headers.get_all(COOKIE) {
         let Ok(cookie_str) = header_value.to_str() else {
             continue;
@@ -71,15 +147,28 @@ pub fn extract_session_steam_id(headers: &HeaderMap, secret: &str, now: i64) -> 
         for pair in cookie_str.split(';') {
             let trimmed = pair.trim();
             if let Some((name, value)) = trimmed.split_once('=') {
-                if name.trim() == SESSION_COOKIE_NAME {
-                    if let Some(steam_id) = verify_session_token(value.trim(), secret, now) {
-                        return Some(steam_id);
-                    }
+                if name.trim() == cookie_name {
+                    values.push(value.trim().to_string());
                 }
             }
         }
     }
+    values
+}
+
+pub fn extract_session_steam_id(headers: &HeaderMap, secret: &str, now: i64) -> Option<String> {
+    for value in extract_cookie_values(headers, SESSION_COOKIE_NAME) {
+        if let Some(steam_id) = verify_session_token(&value, secret, now) {
+            return Some(steam_id);
+        }
+    }
     None
+}
+
+pub fn extract_openid_state_cookie(headers: &HeaderMap) -> Option<String> {
+    extract_cookie_values(headers, OPENID_STATE_COOKIE_NAME)
+        .into_iter()
+        .find(|v| is_valid_openid_state(v))
 }
 
 pub fn build_set_cookie_header(token: &str, is_https: bool) -> String {
@@ -94,16 +183,35 @@ pub fn build_clear_cookie_header(is_https: bool) -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure}")
 }
 
-pub fn build_steam_openid_login_url(public_url: &str) -> Result<String, AppError> {
+pub fn build_openid_state_cookie_header(state: &str, is_https: bool) -> String {
+    let secure = if is_https { "; Secure" } else { "" };
+    format!(
+        "{OPENID_STATE_COOKIE_NAME}={state}; HttpOnly; Path=/api/auth/steam/callback; SameSite=Lax; Max-Age={OPENID_STATE_TTL_SECS}{secure}"
+    )
+}
+
+pub fn build_clear_openid_state_cookie_header(is_https: bool) -> String {
+    let secure = if is_https { "; Secure" } else { "" };
+    format!(
+        "{OPENID_STATE_COOKIE_NAME}=; HttpOnly; Path=/api/auth/steam/callback; SameSite=Lax; Max-Age=0{secure}"
+    )
+}
+
+pub fn build_steam_openid_login_url(public_url: &str, state: &str) -> Result<String, AppError> {
+    if !is_valid_openid_state(state) {
+        return Err(AppError::Internal("Invalid OpenID state token".to_string()));
+    }
     let base = public_url.trim_end_matches('/');
-    let return_to = format!("{base}/api/auth/steam/callback");
+    let mut return_to_url = Url::parse(&format!("{base}/api/auth/steam/callback"))
+        .map_err(|e| AppError::Internal(format!("OpenID return_to URL 생성 실패: {e}")))?;
+    return_to_url.query_pairs_mut().append_pair("state", state);
 
     let mut url = Url::parse(STEAM_OPENID_ENDPOINT)
         .map_err(|e| AppError::Internal(format!("OpenID URL 생성 실패: {e}")))?;
     url.query_pairs_mut()
         .append_pair("openid.ns", OPENID_NS)
         .append_pair("openid.mode", "checkid_setup")
-        .append_pair("openid.return_to", &return_to)
+        .append_pair("openid.return_to", return_to_url.as_str())
         .append_pair("openid.realm", base)
         .append_pair("openid.identity", OPENID_IDENTIFIER_SELECT)
         .append_pair("openid.claimed_id", OPENID_IDENTIFIER_SELECT);
@@ -113,6 +221,18 @@ pub fn build_steam_openid_login_url(public_url: &str) -> Result<String, AppError
 
 pub fn extract_steam_id_from_claimed_id(claimed_id: &str) -> Option<String> {
     let parsed = Url::parse(claimed_id).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+
     let host = parsed.host_str()?;
     if host != "steamcommunity.com" && host != "www.steamcommunity.com" {
         return None;
@@ -128,17 +248,116 @@ pub fn extract_steam_id_from_claimed_id(claimed_id: &str) -> Option<String> {
     None
 }
 
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parse an OpenID 2.0 `response_nonce` (`YYYY-MM-DDTHH:MM:SSZ<unique>`) into Unix seconds.
+pub fn parse_openid_nonce_timestamp(nonce: &str) -> Option<i64> {
+    if nonce.len() < 21 || nonce.len() > 255 {
+        return None;
+    }
+    if !nonce.is_ascii() || nonce.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+
+    let ts = &nonce[..20];
+    let bytes = ts.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+
+    let year: i64 = ts[0..4].parse().ok()?;
+    let month: u32 = ts[5..7].parse().ok()?;
+    let day: u32 = ts[8..10].parse().ok()?;
+    let hour: u32 = ts[11..13].parse().ok()?;
+    let minute: u32 = ts[14..16].parse().ok()?;
+    let second: u32 = ts[17..19].parse().ok()?;
+
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+}
+
 pub fn validate_openid_callback_params(
     public_url: &str,
+    expected_state: &str,
     params: &HashMap<String, String>,
-) -> Result<String, AppError> {
+    now: i64,
+) -> Result<(String, String), OpenIdError> {
     let mode = params.get("openid.mode").map(String::as_str).unwrap_or("");
     if mode == "cancel" {
-        return Err(AppError::Unauthorized("Steam 로그인이 취소되었습니다.".to_string()));
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::Cancelled,
+            "Steam login cancelled by user",
+        ));
     }
+
+    if !is_valid_openid_state(expected_state) {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidState,
+            "Missing or invalid OpenID state cookie",
+        ));
+    }
+
+    let actual_state = params.get("state").map(String::as_str).unwrap_or("");
+    if !constant_time_eq(expected_state, actual_state) {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidState,
+            "OpenID state parameter does not match cookie",
+        ));
+    }
+
+    let ns = params.get("openid.ns").map(String::as_str).unwrap_or("");
+    if ns != OPENID_NS {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Invalid or missing openid.ns",
+        ));
+    }
+
     if mode != "id_res" {
-        return Err(AppError::Unauthorized(
-            "유효하지 않은 Steam OpenID 응답 모드입니다.".to_string(),
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Invalid openid.mode",
         ));
     }
 
@@ -147,31 +366,59 @@ pub fn validate_openid_callback_params(
         .map(String::as_str)
         .unwrap_or("");
     if op_endpoint != STEAM_OPENID_ENDPOINT {
-        return Err(AppError::Unauthorized(
-            "신뢰할 수 없는 OpenID 공급자 응답입니다.".to_string(),
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Untrusted openid.op_endpoint",
         ));
     }
 
-    let expected_return_to =
-        format!("{}/api/auth/steam/callback", public_url.trim_end_matches('/'));
-    let expected_url = Url::parse(&expected_return_to)
-        .map_err(|e| AppError::Internal(format!("return_to URL 파싱 실패: {e}")))?;
+    let expected_return_to = format!(
+        "{}/api/auth/steam/callback",
+        public_url.trim_end_matches('/')
+    );
+    let expected_url = Url::parse(&expected_return_to).map_err(|_| {
+        OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Server public_url is invalid",
+        )
+    })?;
 
     let return_to = params
         .get("openid.return_to")
         .map(String::as_str)
         .unwrap_or("");
     let actual_url = Url::parse(return_to).map_err(|_| {
-        AppError::Unauthorized("OpenID return_to 주소가 유효하지 않습니다.".to_string())
+        OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Malformed openid.return_to",
+        )
     })?;
 
     if actual_url.scheme() != expected_url.scheme()
         || actual_url.host_str() != expected_url.host_str()
         || actual_url.port_or_known_default() != expected_url.port_or_known_default()
         || actual_url.path() != expected_url.path()
+        || !actual_url.username().is_empty()
+        || actual_url.password().is_some()
+        || actual_url.fragment().is_some()
     {
-        return Err(AppError::Unauthorized(
-            "OpenID return_to 주소가 일치하지 않습니다.".to_string(),
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "openid.return_to origin or path mismatch",
+        ));
+    }
+
+    let return_to_pairs: Vec<(String, String)> = actual_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if return_to_pairs.len() != 1
+        || return_to_pairs[0].0 != "state"
+        || !constant_time_eq(&return_to_pairs[0].1, expected_state)
+    {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidState,
+            "openid.return_to state query mismatch",
         ));
     }
 
@@ -180,15 +427,35 @@ pub fn validate_openid_callback_params(
         .map(String::as_str)
         .unwrap_or("");
     let steam_id = extract_steam_id_from_claimed_id(claimed_id).ok_or_else(|| {
-        AppError::Unauthorized("Steam OpenID 응답에서 SteamID64를 추출할 수 없습니다.".to_string())
+        OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Invalid openid.claimed_id",
+        )
     })?;
 
-    if let Some(identity) = params.get("openid.identity") {
-        if identity != claimed_id {
-            return Err(AppError::Unauthorized(
-                "Steam OpenID identity와 claimed_id가 일치하지 않습니다.".to_string(),
-            ));
-        }
+    let Some(identity) = params.get("openid.identity").map(String::as_str) else {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Missing openid.identity",
+        ));
+    };
+    if identity != claimed_id {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "openid.identity does not match openid.claimed_id",
+        ));
+    }
+
+    let sig = params.get("openid.sig").map(String::as_str).unwrap_or("");
+    let assoc_handle = params
+        .get("openid.assoc_handle")
+        .map(String::as_str)
+        .unwrap_or("");
+    if sig.trim().is_empty() || assoc_handle.trim().is_empty() {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Missing openid.sig or openid.assoc_handle",
+        ));
     }
 
     let signed_fields: Vec<&str> = params
@@ -198,23 +465,79 @@ pub fn validate_openid_callback_params(
         .split(',')
         .map(str::trim)
         .collect();
-    for required in ["op_endpoint", "return_to", "claimed_id", "identity"] {
+    for required in [
+        "op_endpoint",
+        "return_to",
+        "claimed_id",
+        "identity",
+        "response_nonce",
+        "assoc_handle",
+    ] {
         if !signed_fields.contains(&required) {
-            return Err(AppError::Unauthorized(format!(
-                "Steam OpenID 서명 필드({required})가 누락되었습니다."
-            )));
+            return Err(OpenIdError::new(
+                OpenIdErrorCode::InvalidResponse,
+                format!("Missing required signed field: {required}"),
+            ));
         }
     }
 
-    Ok(steam_id)
+    let nonce = params
+        .get("openid.response_nonce")
+        .map(String::as_str)
+        .unwrap_or("");
+    let nonce_ts = parse_openid_nonce_timestamp(nonce).ok_or_else(|| {
+        OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Invalid openid.response_nonce format",
+        )
+    })?;
+    if (now - nonce_ts).abs() > OPENID_NONCE_WINDOW_SECS {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::ReplayDetected,
+            "openid.response_nonce timestamp outside allowed window",
+        ));
+    }
+
+    Ok((steam_id, nonce.to_string()))
+}
+
+pub fn parse_check_authentication_response(body: &str) -> bool {
+    let mut has_ns = false;
+    let mut is_valid = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed == format!("ns:{OPENID_NS}") {
+            has_ns = true;
+        } else if trimmed == "is_valid:true" {
+            is_valid = true;
+        }
+    }
+    has_ns && is_valid
 }
 
 pub async fn verify_steam_openid_callback(
     http: &reqwest::Client,
+    db: &Db,
     public_url: &str,
+    expected_state: &str,
     params: &HashMap<String, String>,
-) -> Result<String, AppError> {
-    let steam_id = validate_openid_callback_params(public_url, params)?;
+    now: i64,
+) -> Result<String, OpenIdError> {
+    let (steam_id, nonce) =
+        validate_openid_callback_params(public_url, expected_state, params, now)?;
+
+    let already_used = db.has_openid_nonce(&nonce, now).await.map_err(|_| {
+        OpenIdError::new(
+            OpenIdErrorCode::UpstreamError,
+            "Failed to check OpenID nonce store",
+        )
+    })?;
+    if already_used {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::ReplayDetected,
+            "OpenID response_nonce replay detected",
+        ));
+    }
 
     let mut form_params: Vec<(String, String)> = Vec::new();
     for (k, v) in params {
@@ -232,24 +555,58 @@ pub async fn verify_steam_openid_callback(
         .form(&form_params)
         .send()
         .await
-        .map_err(|e| AppError::SteamUpstream(format!("Steam OpenID 검증 요청 실패: {e}")))?;
+        .map_err(|e| {
+            OpenIdError::new(
+                OpenIdErrorCode::UpstreamError,
+                format!(
+                    "Steam OpenID verification request failed: {}",
+                    sanitize_reqwest_error(&e)
+                ),
+            )
+        })?;
 
     if !resp.status().is_success() {
-        return Err(AppError::SteamUpstream(format!(
-            "Steam OpenID 검증 HTTP 오류: {}",
-            resp.status()
-        )));
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::UpstreamError,
+            format!("Steam OpenID verification HTTP error: {}", resp.status()),
+        ));
     }
 
-    let body = resp
-        .text()
+    let bytes = read_response_bytes_limited(resp, MAX_OPENID_VERIFY_RESPONSE_BYTES, "Steam OpenID")
         .await
-        .map_err(|e| AppError::SteamUpstream(format!("Steam OpenID 검증 응답 읽기 실패: {e}")))?;
+        .map_err(|e| {
+            OpenIdError::new(
+                OpenIdErrorCode::UpstreamError,
+                format!("Steam OpenID response read error: {e:?}"),
+            )
+        })?;
+    let body = String::from_utf8(bytes).map_err(|_| {
+        OpenIdError::new(
+            OpenIdErrorCode::UpstreamError,
+            "Steam OpenID response was not valid UTF-8",
+        )
+    })?;
 
-    let is_valid = body.lines().any(|line| line.trim() == "is_valid:true");
-    if !is_valid {
-        return Err(AppError::Unauthorized(
-            "Steam OpenID 서명 검증에 실패했습니다.".to_string(),
+    if !parse_check_authentication_response(&body) {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Steam OpenID signature verification failed",
+        ));
+    }
+
+    let consumed = db
+        .consume_openid_nonce(&nonce, now, now + OPENID_NONCE_WINDOW_SECS)
+        .await
+        .map_err(|_| {
+            OpenIdError::new(
+                OpenIdErrorCode::UpstreamError,
+                "Failed to persist consumed OpenID nonce",
+            )
+        })?;
+    if !consumed {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::ReplayDetected,
+            "Concurrent OpenID response_nonce replay detected",
         ));
     }
 
@@ -260,37 +617,70 @@ pub async fn verify_steam_openid_callback(
 mod tests {
     use super::*;
 
+    const TEST_SECRET: &str = "7f4e9b2c1a8d6f305e9c2a4b7d1f8e360a9c5b2d4e7f1a8c";
+    const TEST_STATE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
     #[test]
-    fn session_token_sign_verify_tamper_and_expiry() {
-        let secret = "super-secret-test-key";
+    fn session_token_sign_verify_tamper_expiry_and_weak_secret_rejection() {
         let now = 1_700_000_000;
         let steam_id = "76561198000000001";
 
-        let token = create_session_token(steam_id, secret, now).expect("create token");
+        let token = create_session_token(steam_id, TEST_SECRET, now).expect("create token");
         assert_eq!(
-            verify_session_token(&token, secret, now + 10).as_deref(),
+            verify_session_token(&token, TEST_SECRET, now + 10).as_deref(),
             Some(steam_id)
         );
 
         // Wrong secret fails
-        assert_eq!(verify_session_token(&token, "wrong-secret", now + 10), None);
+        assert_eq!(
+            verify_session_token(
+                &token,
+                "1c8f4a2e9d7b6053e1a9c4b7f2d8e5063a1c9f4b2d7e8a5c",
+                now + 10
+            ),
+            None
+        );
+
+        // Weak / placeholder secret rejected on both sign and verify
+        assert!(create_session_token(steam_id, "change-me-to-a-long-random-secret", now).is_err());
+        assert_eq!(
+            verify_session_token(&token, "change-me-to-a-long-random-secret", now + 10),
+            None
+        );
 
         // Expired token fails
         assert_eq!(
-            verify_session_token(&token, secret, now + SESSION_TTL_SECS + 1),
+            verify_session_token(&token, TEST_SECRET, now + SESSION_TTL_SECS + 1),
             None
         );
 
         // Tampered payload fails
         let tampered = token.replacen("76561198000000001", "76561198000000002", 1);
-        assert_eq!(verify_session_token(&tampered, secret, now + 10), None);
+        assert_eq!(verify_session_token(&tampered, TEST_SECRET, now + 10), None);
     }
 
     #[test]
     fn extract_steam_id_from_claimed_id_cases() {
         assert_eq!(
-            extract_steam_id_from_claimed_id("https://steamcommunity.com/openid/id/76561198012345678").as_deref(),
+            extract_steam_id_from_claimed_id(
+                "https://steamcommunity.com/openid/id/76561198012345678"
+            )
+            .as_deref(),
             Some("76561198012345678")
+        );
+        // Reject non-HTTPS scheme
+        assert_eq!(
+            extract_steam_id_from_claimed_id(
+                "http://steamcommunity.com/openid/id/76561198012345678"
+            ),
+            None
+        );
+        // Reject query/fragment/port/userinfo
+        assert_eq!(
+            extract_steam_id_from_claimed_id(
+                "https://steamcommunity.com/openid/id/76561198012345678?foo=1"
+            ),
+            None
         );
         assert_eq!(
             extract_steam_id_from_claimed_id("https://evil.example/openid/id/76561198012345678"),
@@ -302,9 +692,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn openid_nonce_timestamp_parsing() {
+        // 2025-06-15T12:00:00Z == 1749988800
+        assert_eq!(
+            parse_openid_nonce_timestamp("2025-06-15T12:00:00Zuniq123"),
+            Some(1_749_988_800)
+        );
+        assert_eq!(parse_openid_nonce_timestamp("2025-06-15T12:00:00Z"), None);
+        assert_eq!(
+            parse_openid_nonce_timestamp("2025-02-29T00:00:00Zabc"),
+            None
+        );
+        assert_eq!(
+            parse_openid_nonce_timestamp("2024-02-29T00:00:00Zabc"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(parse_openid_nonce_timestamp("not-a-nonce"), None);
+    }
+
     fn sample_openid_params() -> HashMap<String, String> {
         let claimed = "https://steamcommunity.com/openid/id/76561198012345678".to_string();
         HashMap::from([
+            ("state".to_string(), TEST_STATE.to_string()),
             ("openid.ns".to_string(), OPENID_NS.to_string()),
             ("openid.mode".to_string(), "id_res".to_string()),
             (
@@ -313,10 +723,16 @@ mod tests {
             ),
             (
                 "openid.return_to".to_string(),
-                "http://localhost:5173/api/auth/steam/callback".to_string(),
+                format!("http://localhost:5173/api/auth/steam/callback?state={TEST_STATE}"),
             ),
             ("openid.claimed_id".to_string(), claimed.clone()),
             ("openid.identity".to_string(), claimed),
+            (
+                "openid.response_nonce".to_string(),
+                "2025-06-15T12:00:00Zabc123unique".to_string(),
+            ),
+            ("openid.assoc_handle".to_string(), "1234567890".to_string()),
+            ("openid.sig".to_string(), "base64signature==".to_string()),
             (
                 "openid.signed".to_string(),
                 "signed,op_endpoint,claimed_id,identity,return_to,response_nonce,assoc_handle"
@@ -327,55 +743,155 @@ mod tests {
 
     #[test]
     fn validate_openid_callback_params_security_checks() {
+        let now = 1_749_988_820; // 20s after sample nonce
         let valid = sample_openid_params();
+        let (steam_id, nonce) =
+            validate_openid_callback_params("http://localhost:5173", TEST_STATE, &valid, now)
+                .expect("valid openid");
+        assert_eq!(steam_id, "76561198012345678");
+        assert_eq!(nonce, "2025-06-15T12:00:00Zabc123unique");
+
+        // Login CSRF: mismatched state cookie
         assert_eq!(
-            validate_openid_callback_params("http://localhost:5173", &valid)
-                .expect("valid openid")
-                .as_str(),
-            "76561198012345678"
+            validate_openid_callback_params(
+                "http://localhost:5173",
+                "00001111222233334444555566667777",
+                &valid,
+                now
+            )
+            .unwrap_err()
+            .code,
+            OpenIdErrorCode::InvalidState
         );
 
+        // Cancelled
         let mut cancelled = valid.clone();
         cancelled.insert("openid.mode".to_string(), "cancel".to_string());
-        assert!(validate_openid_callback_params("http://localhost:5173", &cancelled).is_err());
+        assert_eq!(
+            validate_openid_callback_params("http://localhost:5173", TEST_STATE, &cancelled, now)
+                .unwrap_err()
+                .code,
+            OpenIdErrorCode::Cancelled
+        );
 
-        // Reject host/path prefix spoofing (e.g. callback.evil.com or /callback-spoof)
+        // Missing or wrong openid.ns
+        let mut bad_ns = valid.clone();
+        bad_ns.insert("openid.ns".to_string(), "http://evil.example".to_string());
+        assert!(
+            validate_openid_callback_params("http://localhost:5173", TEST_STATE, &bad_ns, now)
+                .is_err()
+        );
+
+        // Reject host/path prefix spoofing
         let mut spoofed_return = valid.clone();
         spoofed_return.insert(
             "openid.return_to".to_string(),
-            "http://localhost:5173/api/auth/steam/callback.evil".to_string(),
+            format!("http://localhost:5173/api/auth/steam/callback.evil?state={TEST_STATE}"),
         );
-        assert!(validate_openid_callback_params("http://localhost:5173", &spoofed_return).is_err());
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &spoofed_return,
+            now
+        )
+        .is_err());
 
+        // Reject extra query params in return_to
+        let mut extra_query = valid.clone();
+        extra_query.insert(
+            "openid.return_to".to_string(),
+            format!("http://localhost:5173/api/auth/steam/callback?state={TEST_STATE}&next=evil"),
+        );
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &extra_query,
+            now
+        )
+        .is_err());
+
+        // Reject wrong port
         let mut wrong_port = valid.clone();
         wrong_port.insert(
             "openid.return_to".to_string(),
-            "http://localhost:9999/api/auth/steam/callback".to_string(),
+            format!("http://localhost:9999/api/auth/steam/callback?state={TEST_STATE}"),
         );
-        assert!(validate_openid_callback_params("http://localhost:5173", &wrong_port).is_err());
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &wrong_port,
+            now
+        )
+        .is_err());
 
+        // Reject missing openid.identity
+        let mut missing_identity = valid.clone();
+        missing_identity.remove("openid.identity");
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &missing_identity,
+            now
+        )
+        .is_err());
+
+        // Reject mismatched identity
         let mut mismatched_identity = valid.clone();
         mismatched_identity.insert(
             "openid.identity".to_string(),
             "https://steamcommunity.com/openid/id/76561198999999999".to_string(),
         );
-        assert!(
-            validate_openid_callback_params("http://localhost:5173", &mismatched_identity).is_err()
-        );
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &mismatched_identity,
+            now
+        )
+        .is_err());
 
+        // Reject missing response_nonce in openid.signed
         let mut missing_signed = valid.clone();
         missing_signed.insert(
             "openid.signed".to_string(),
-            "op_endpoint,return_to,identity".to_string(),
+            "op_endpoint,return_to,claimed_id,identity,assoc_handle".to_string(),
         );
-        assert!(validate_openid_callback_params("http://localhost:5173", &missing_signed).is_err());
+        assert!(validate_openid_callback_params(
+            "http://localhost:5173",
+            TEST_STATE,
+            &missing_signed,
+            now
+        )
+        .is_err());
+
+        // Reject expired nonce timestamp (>300s)
+        assert_eq!(
+            validate_openid_callback_params(
+                "http://localhost:5173",
+                TEST_STATE,
+                &valid,
+                now + OPENID_NONCE_WINDOW_SECS + 50
+            )
+            .unwrap_err()
+            .code,
+            OpenIdErrorCode::ReplayDetected
+        );
+    }
+
+    #[test]
+    fn check_authentication_parser_requires_ns_and_is_valid_true() {
+        assert!(parse_check_authentication_response(
+            "ns:http://specs.openid.net/auth/2.0\nis_valid:true\n"
+        ));
+        assert!(!parse_check_authentication_response("is_valid:true\n"));
+        assert!(!parse_check_authentication_response(
+            "ns:http://specs.openid.net/auth/2.0\nis_valid:false\n"
+        ));
     }
 
     #[test]
     fn extract_session_steam_id_from_multiple_cookies() {
-        let secret = "cookie-secret";
         let now = 1_700_000_000;
-        let token = create_session_token("76561198012345678", secret, now).expect("token");
+        let token = create_session_token("76561198012345678", TEST_SECRET, now).expect("token");
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -385,7 +901,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            extract_session_steam_id(&headers, secret, now + 1).as_deref(),
+            extract_session_steam_id(&headers, TEST_SECRET, now + 1).as_deref(),
             Some("76561198012345678")
         );
     }

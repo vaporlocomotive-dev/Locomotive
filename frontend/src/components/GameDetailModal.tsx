@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogGame } from '../types';
+import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
 import { ScoreBadge } from './ScoreBadge';
@@ -61,6 +62,8 @@ export function GameDetailModal({
 
   const playtimeLabel = formatPlaytime(game.playtime_forever, true);
   const lastPlayedLabel = formatLastPlayed(game.last_played_at, game.playtime_forever);
+  const safeStoreUrl = sanitizeSteamStoreUrl(game.store_url);
+  const safeLaunchUrl = sanitizeSteamLaunchUrl(game.launch_url);
 
   return (
     <div
@@ -234,22 +237,26 @@ export function GameDetailModal({
             </div>
 
             <div className="flex items-center gap-2">
-              <a
-                href={game.store_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:border-sky-500/50 hover:text-sky-300"
-              >
-                <span>Steam 상점</span>
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
-              <a
-                href={game.launch_url}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
-              >
-                <Play className="h-3.5 w-3.5 fill-current" />
-                <span>Steam 실행</span>
-              </a>
+              {safeStoreUrl && (
+                <a
+                  href={safeStoreUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:border-sky-500/50 hover:text-sky-300"
+                >
+                  <span>Steam 상점</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+              {safeLaunchUrl && (
+                <a
+                  href={safeLaunchUrl}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  <span>Steam 실행</span>
+                </a>
+              )}
             </div>
           </div>
         </div>

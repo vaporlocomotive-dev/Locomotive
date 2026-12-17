@@ -1,6 +1,7 @@
 import { Bookmark, ExternalLink, Eye, EyeOff, Play } from 'lucide-react';
 import { formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogGame } from '../types';
+import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
 import { ScoreBadge } from './ScoreBadge';
@@ -44,6 +45,8 @@ export function GameTable({
               const lastPlayed = formatLastPlayed(game.last_played_at, game.playtime_forever);
               const isBookmarked = bookmarkedIds.has(game.app_id);
               const isHidden = hiddenIds.has(game.app_id);
+              const safeStoreUrl = sanitizeSteamStoreUrl(game.store_url);
+              const safeLaunchUrl = sanitizeSteamLaunchUrl(game.launch_url);
 
               return (
                 <tr
@@ -173,22 +176,26 @@ export function GameTable({
                           <EyeOff className="h-3.5 w-3.5" />
                         )}
                       </button>
-                      <a
-                        href={game.store_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
-                      >
-                        상점
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                      <a
-                        href={game.launch_url}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
-                      >
-                        <Play className="h-3 w-3 fill-current" />
-                        실행
-                      </a>
+                      {safeStoreUrl && (
+                        <a
+                          href={safeStoreUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-sky-500/50 hover:text-sky-300"
+                        >
+                          상점
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      {safeLaunchUrl && (
+                        <a
+                          href={safeLaunchUrl}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                        >
+                          <Play className="h-3 w-3 fill-current" />
+                          실행
+                        </a>
+                      )}
                     </div>
                   </td>
                 </tr>

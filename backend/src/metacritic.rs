@@ -4,18 +4,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::response::sse::Event;
-use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::db::{now_unix_secs, CachedMetacritic, Db, CURRENT_OVERVIEW_VERSION};
+use crate::error::AppError;
 use crate::models::{JobDoneEvent, JobStatusEvent, MetacriticItemEvent, MetacriticStatus};
 use crate::steam::{SteamClient, StoreMetacriticFetch};
 
-const MAX_JOB_APP_IDS: usize = 2000;
+pub const MAX_JOB_APP_IDS: usize = 2000;
+pub const MAX_ACTIVE_JOBS: usize = 64;
+pub const MAX_CONCURRENT_SSE_STREAMS: usize = 8;
 const JOB_TTL_SECS: u64 = 600;
+const NOT_FOUND_CACHE_TTL_SECS: u64 = 3_600;
+const MAX_NOT_FOUND_CACHE_ENTRIES: usize = 2_048;
 const REQUEST_MIN_GAP_MS: u64 = 350;
 const MAX_CONCURRENT_REQUESTS: usize = 2;
 const MAX_RATE_LIMIT_RETRIES: usize = 2;
@@ -25,6 +30,7 @@ pub struct PendingJob {
     pub id: String,
     pub app_ids: Vec<u32>,
     pub force_refresh: bool,
+    pub owner_steam_id: Option<String>,
     pub created_at: Instant,
 }
 
@@ -32,6 +38,8 @@ pub struct PendingJob {
 pub struct MetacriticJobManager {
     jobs: Arc<RwLock<HashMap<String, PendingJob>>>,
     semaphore: Arc<Semaphore>,
+    sse_semaphore: Arc<Semaphore>,
+    not_found_cache: Arc<RwLock<HashMap<u32, Instant>>>,
     last_request: Arc<Mutex<Option<Instant>>>,
     cooldown_until: Arc<Mutex<Option<Instant>>>,
 }
@@ -129,43 +137,124 @@ impl MetacriticJobManager {
         Self {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            sse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+            not_found_cache: Arc::new(RwLock::new(HashMap::new())),
             last_request: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub async fn create_job(&self, app_ids: Vec<u32>, force_refresh: bool) -> (String, usize) {
-        let mut seen = HashSet::new();
-        let mut deduped = Vec::new();
+    pub async fn create_job(
+        &self,
+        app_ids: Vec<u32>,
+        force_refresh: bool,
+        owner_steam_id: Option<String>,
+    ) -> Result<(String, usize), AppError> {
+        if app_ids.is_empty() {
+            return Err(AppError::BadRequest(
+                "조회할 게임의 app_ids 목록이 비어 있습니다.".to_string(),
+            ));
+        }
+        if app_ids.len() > MAX_JOB_APP_IDS {
+            return Err(AppError::BadRequest(format!(
+                "한 번에 조회할 수 있는 최대 게임 수({MAX_JOB_APP_IDS}개)를 초과했습니다."
+            )));
+        }
+
+        let mut seen = HashSet::with_capacity(app_ids.len());
+        let mut deduped = Vec::with_capacity(app_ids.len());
         for app_id in app_ids {
             if seen.insert(app_id) {
                 deduped.push(app_id);
-                if deduped.len() >= MAX_JOB_APP_IDS {
-                    break;
-                }
             }
         }
 
         let job_id = Uuid::new_v4().to_string();
         let total = deduped.len();
+        let now = Instant::now();
         let job = PendingJob {
             id: job_id.clone(),
             app_ids: deduped,
             force_refresh,
-            created_at: Instant::now(),
+            owner_steam_id,
+            created_at: now,
         };
 
         let mut jobs = self.jobs.write().await;
-        let now = Instant::now();
         jobs.retain(|_, existing| now.duration_since(existing.created_at).as_secs() < JOB_TTL_SECS);
+        if jobs.len() >= MAX_ACTIVE_JOBS {
+            return Err(AppError::TooManyRequests(
+                "현재 대기 중인 메타크리틱 조회 작업이 너무 많습니다. 잠시 후 다시 시도해 주세요."
+                    .to_string(),
+            ));
+        }
         jobs.insert(job_id.clone(), job);
 
-        (job_id, total)
+        Ok((job_id, total))
     }
 
-    pub async fn get_job(&self, job_id: &str) -> Option<PendingJob> {
-        let jobs = self.jobs.read().await;
-        jobs.get(job_id).cloned()
+    /// Claim a non-expired job once for SSE streaming, enforcing optional owner match and SSE concurrency limits.
+    pub async fn claim_job_for_stream(
+        &self,
+        job_id: &str,
+        requester_steam_id: Option<&str>,
+    ) -> Result<(PendingJob, OwnedSemaphorePermit), AppError> {
+        let mut jobs = self.jobs.write().await;
+        let now = Instant::now();
+        jobs.retain(|_, existing| now.duration_since(existing.created_at).as_secs() < JOB_TTL_SECS);
+
+        let Some(existing) = jobs.get(job_id) else {
+            return Err(AppError::NotFound(
+                "메타크리틱 조회 작업을 찾을 수 없거나 만료되었습니다.".to_string(),
+            ));
+        };
+
+        if let Some(ref owner) = existing.owner_steam_id {
+            if requester_steam_id != Some(owner.as_str()) {
+                return Err(AppError::Forbidden(
+                    "이 메타크리틱 조회 작업에 접근할 권한이 없습니다.".to_string(),
+                ));
+            }
+        }
+
+        let permit = Arc::clone(&self.sse_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AppError::TooManyRequests(
+                    "동시 스트리밍 연결 한도에 도달했습니다. 잠시 후 다시 시도해 주세요."
+                        .to_string(),
+                )
+            })?;
+
+        let job = jobs.remove(job_id).ok_or_else(|| {
+            AppError::NotFound("메타크리틱 조회 작업을 찾을 수 없거나 만료되었습니다.".to_string())
+        })?;
+        Ok((job, permit))
+    }
+
+    async fn is_cached_not_found(&self, app_id: u32) -> bool {
+        let cache = self.not_found_cache.read().await;
+        cache
+            .get(&app_id)
+            .is_some_and(|recorded_at| recorded_at.elapsed().as_secs() < NOT_FOUND_CACHE_TTL_SECS)
+    }
+
+    async fn record_not_found(&self, app_id: u32) {
+        let now = Instant::now();
+        let mut cache = self.not_found_cache.write().await;
+        cache.retain(|_, recorded_at| {
+            now.duration_since(*recorded_at).as_secs() < NOT_FOUND_CACHE_TTL_SECS
+        });
+        if cache.len() >= MAX_NOT_FOUND_CACHE_ENTRIES && !cache.contains_key(&app_id) {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, recorded_at)| *recorded_at)
+                .map(|(&k, _)| k)
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(app_id, now);
     }
 
     async fn record_cooldown(&self, wait_secs: u64) {
@@ -222,6 +311,12 @@ impl MetacriticJobManager {
         sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
     ) -> Option<FetchedItem> {
         if !force_refresh {
+            if self.is_cached_not_found(app_id).await {
+                return Some(FetchedItem::empty_with_status(
+                    app_id,
+                    MetacriticStatus::NoScore,
+                ));
+            }
             if let Ok(fresh_cache) = db
                 .get_cached_metacritic_batch(&[app_id], now_unix_secs())
                 .await
@@ -342,26 +437,8 @@ impl MetacriticJobManager {
                     });
                 }
                 Ok(StoreMetacriticFetch::NotFound) => {
-                    let cache_entry = CachedMetacritic {
-                        app_id,
-                        metacritic_score: None,
-                        metacritic_url: None,
-                        genres: Vec::new(),
-                        release_date: None,
-                        short_description: None,
-                        is_free: None,
-                        price_formatted: None,
-                        price_initial_formatted: None,
-                        price_final_cents: None,
-                        discount_percent: None,
-                        overview_version: CURRENT_OVERVIEW_VERSION,
-                        fetch_status: "not_found".to_string(),
-                        fetched_at: now_unix_secs(),
-                    };
-                    if let Err(err) = db.upsert_metacritic(&cache_entry).await {
-                        warn!("Failed to cache not_found for app_id={app_id}: {:?}", err);
-                    }
-
+                    // Keep negative lookups in a bounded in-memory cache rather than growing SQLite disk unboundedly.
+                    self.record_not_found(app_id).await;
                     return Some(FetchedItem::empty_with_status(
                         app_id,
                         MetacriticStatus::NoScore,
@@ -381,6 +458,7 @@ impl MetacriticJobManager {
     pub fn stream_job(
         &self,
         job: PendingJob,
+        sse_permit: OwnedSemaphorePermit,
         db: Db,
         steam: SteamClient,
     ) -> ReceiverStream<Result<Event, Infallible>> {
@@ -388,6 +466,7 @@ impl MetacriticJobManager {
         let manager = self.clone();
 
         tokio::spawn(async move {
+            let _sse_permit = sse_permit;
             let total = job.app_ids.len();
             debug!(
                 job_id = %job.id,
@@ -561,4 +640,106 @@ async fn send_json_event<T: serde::Serialize>(
     let json = serde_json::to_string(payload).map_err(|_| ())?;
     let event = Event::default().event(event_name).data(json);
     tx.send(Ok(event)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enforces_app_id_limit_active_job_cap_single_use_and_ownership() {
+        let mgr = MetacriticJobManager::new();
+
+        // Reject oversized app_ids list before storing
+        let oversized: Vec<u32> = (1..=(MAX_JOB_APP_IDS as u32 + 1)).collect();
+        let err = mgr.create_job(oversized, false, None).await.unwrap_err();
+        assert_eq!(err.code(), "BAD_REQUEST");
+
+        // Owner isolation + single-use claim
+        let (owned_id, _) = mgr
+            .create_job(vec![620], true, Some("76561198012345678".to_string()))
+            .await
+            .unwrap();
+        let forbidden = mgr
+            .claim_job_for_stream(&owned_id, Some("76561198999999999"))
+            .await
+            .unwrap_err();
+        assert_eq!(forbidden.code(), "FORBIDDEN");
+
+        let (_job, permit) = mgr
+            .claim_job_for_stream(&owned_id, Some("76561198012345678"))
+            .await
+            .unwrap();
+        // Second claim on same job_id fails (single-use prevents SSE replay fan-out)
+        let replay = mgr
+            .claim_job_for_stream(&owned_id, Some("76561198012345678"))
+            .await
+            .unwrap_err();
+        assert_eq!(replay.code(), "NOT_FOUND");
+        drop(permit);
+
+        // Active job table cap
+        for i in 0..MAX_ACTIVE_JOBS {
+            mgr.create_job(vec![(i + 1) as u32], false, None)
+                .await
+                .unwrap();
+        }
+        let capped = mgr.create_job(vec![9999], false, None).await.unwrap_err();
+        assert_eq!(capped.code(), "TOO_MANY_REQUESTS");
+    }
+
+    #[tokio::test]
+    async fn enforces_job_ttl_and_concurrent_sse_stream_limit() {
+        let mgr = MetacriticJobManager::new();
+
+        // Expired job cannot be claimed even if create_job hasn't run again
+        let expired_id = "expired-job".to_string();
+        {
+            let mut jobs = mgr.jobs.write().await;
+            jobs.insert(
+                expired_id.clone(),
+                PendingJob {
+                    id: expired_id.clone(),
+                    app_ids: vec![620],
+                    force_refresh: false,
+                    owner_steam_id: None,
+                    created_at: Instant::now() - Duration::from_secs(JOB_TTL_SECS + 5),
+                },
+            );
+        }
+        let expired_err = mgr
+            .claim_job_for_stream(&expired_id, None)
+            .await
+            .unwrap_err();
+        assert_eq!(expired_err.code(), "NOT_FOUND");
+
+        // Concurrent SSE stream cap
+        let mut permits = Vec::new();
+        for i in 0..MAX_CONCURRENT_SSE_STREAMS {
+            let (id, _) = mgr
+                .create_job(vec![(i + 1) as u32], false, None)
+                .await
+                .unwrap();
+            let (_, permit) = mgr.claim_job_for_stream(&id, None).await.unwrap();
+            permits.push(permit);
+        }
+        let (extra_id, _) = mgr.create_job(vec![777], false, None).await.unwrap();
+        let sse_err = mgr.claim_job_for_stream(&extra_id, None).await.unwrap_err();
+        assert_eq!(sse_err.code(), "TOO_MANY_REQUESTS");
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn negative_not_found_cache_is_bounded() {
+        let mgr = MetacriticJobManager::new();
+        for id in 1..=(MAX_NOT_FOUND_CACHE_ENTRIES as u32 + 25) {
+            mgr.record_not_found(id).await;
+        }
+        let len = mgr.not_found_cache.read().await.len();
+        assert!(len <= MAX_NOT_FOUND_CACHE_ENTRIES);
+        assert!(
+            mgr.is_cached_not_found(MAX_NOT_FOUND_CACHE_ENTRIES as u32 + 25)
+                .await
+        );
+    }
 }

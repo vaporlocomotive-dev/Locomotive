@@ -1,5 +1,6 @@
 import { formatLastPlayed, formatPlaytime } from '../format.ts';
 import type { BacklogGame, BucketFilter, SortOption } from '../types.ts';
+import { sanitizeSteamStoreUrl } from './url.ts';
 
 export type PriceFilter = 'all' | 'paid' | 'free' | 'discounted';
 
@@ -181,10 +182,16 @@ export function pickTreasureGame(
 }
 
 function escapeCsvCell(value: string): string {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  // Neutralize spreadsheet formula injection (CSV/DDE injection)
+  const safe = /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : value;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
+}
+
+function escapeMarkdownText(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').replace(/([\\[\]()*`])/g, '\\$1');
 }
 
 function bucketLabel(game: BacklogGame): string {
@@ -225,7 +232,7 @@ export function buildGamesCsv(games: BacklogGame[], nowSecs?: number): string {
       game.discount_percent !== null ? String(game.discount_percent) : '',
       game.genres.join(' / '),
       game.release_date ?? '',
-      game.store_url,
+      sanitizeSteamStoreUrl(game.store_url) ?? '',
     ]
       .map(escapeCsvCell)
       .join(',');
@@ -235,17 +242,21 @@ export function buildGamesCsv(games: BacklogGame[], nowSecs?: number): string {
 }
 
 export function buildGamesMarkdown(games: BacklogGame[], personaName: string): string {
+  const safePersona = escapeMarkdownText(personaName);
   const lines = [
-    `## ${personaName} — 내 라이브러리에서 보물찾기 (${games.length}개)`,
+    `## ${safePersona} — 내 라이브러리에서 보물찾기 (${games.length}개)`,
     '',
   ];
 
   for (const game of games) {
+    const safeName = escapeMarkdownText(game.name);
+    const safeUrl = sanitizeSteamStoreUrl(game.store_url);
+    const titlePart = safeUrl ? `**[${safeName}](${safeUrl})**` : `**${safeName}**`;
     const score = game.metacritic_score !== null ? `메타크리틱 ${game.metacritic_score}` : '점수 없음';
     const playtime = formatPlaytime(game.playtime_forever, true);
     const price = game.price_formatted ?? (game.is_free ? '무료' : '가격 정보 없음');
-    const genres = game.genres.length > 0 ? ` · ${game.genres.slice(0, 3).join(', ')}` : '';
-    lines.push(`- **[${game.name}](${game.store_url})** — ${score} · ${playtime} · ${price}${genres}`);
+    const genres = game.genres.length > 0 ? ` · ${game.genres.slice(0, 3).map(escapeMarkdownText).join(', ')}` : '';
+    lines.push(`- ${titlePart} — ${score} · ${playtime} · ${price}${genres}`);
   }
 
   return lines.join('\n');

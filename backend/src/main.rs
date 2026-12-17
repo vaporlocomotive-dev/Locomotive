@@ -45,7 +45,7 @@ async fn main() {
 
     let app = build_app(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let addr = SocketAddr::new(config.bind_addr, config.port);
     info!(
         "Steam Backlog x Metacritic backend listening on http://{} (public_url={}, steam_api_configured={})",
         addr,
