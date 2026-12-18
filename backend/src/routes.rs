@@ -29,8 +29,9 @@ use crate::db::{now_unix_secs, Db};
 use crate::error::AppError;
 use crate::metacritic::MetacriticJobManager;
 use crate::models::{
-    AuthMeResponse, BacklogGame, BacklogResponse, BacklogStats, ConfigResponse, CreateJobRequest,
-    CreateJobResponse, MetacriticStatus, PlayerProfile, ResolveSteamRequest, ResolveSteamResponse,
+    AuthMeResponse, BacklogCriteria, BacklogGame, BacklogResponse, BacklogStats, ConfigResponse,
+    CreateJobRequest, CreateJobResponse, MetacriticStatus, PlayerProfile, ResolveSteamRequest,
+    ResolveSteamResponse,
 };
 use crate::steam::{
     demo_owned_games, demo_player_profile, filter_backlog_games, header_image_url, launch_url,
@@ -68,6 +69,8 @@ pub struct BacklogQuery {
     pub input: Option<String>,
     pub demo: Option<bool>,
     pub refresh_cache: Option<bool>,
+    pub max_playtime_mins: Option<u32>,
+    pub dormant_days: Option<u32>,
 }
 
 const MAX_API_BODY_BYTES: usize = 64 * 1024;
@@ -534,7 +537,12 @@ async fn get_backlog(
         (player, owned)
     };
 
-    let (filtered, counts) = filter_backlog_games(owned, now);
+    let criteria = BacklogCriteria {
+        max_playtime_mins: query.max_playtime_mins.unwrap_or(60).min(600),
+        dormant_days: query.dormant_days.unwrap_or(365).clamp(30, 3650),
+    };
+
+    let (filtered, counts) = filter_backlog_games(owned, now, criteria);
     let target_count = filtered.len();
     let app_ids: Vec<u32> = filtered.iter().map(|g| g.app_id).collect();
 
@@ -577,6 +585,10 @@ async fn get_backlog(
                 price_initial_formatted: entry.price_initial_formatted.clone(),
                 price_final_cents: entry.price_final_cents,
                 discount_percent: entry.discount_percent,
+                platforms: entry.platforms,
+                steam_review_percent: entry.steam_review_percent,
+                steam_review_count: entry.steam_review_count,
+                steam_review_label: entry.steam_review_label.clone(),
                 metacritic_status,
                 cached: true,
             });
@@ -602,6 +614,10 @@ async fn get_backlog(
                 price_initial_formatted: None,
                 price_final_cents: None,
                 discount_percent: None,
+                platforms: None,
+                steam_review_percent: None,
+                steam_review_count: None,
+                steam_review_label: None,
                 metacritic_status: MetacriticStatus::Pending,
                 cached: false,
             });
@@ -612,6 +628,7 @@ async fn get_backlog(
 
     Ok(Json(BacklogResponse {
         player,
+        criteria,
         stats: BacklogStats {
             total_owned_games: counts.total_owned_games,
             unplayed_count: counts.unplayed_count,
@@ -697,6 +714,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::db::{CachedMetacritic, CURRENT_OVERVIEW_VERSION};
+    use crate::models::Platforms;
 
     const INTEGRATION_TEST_SECRET: &str = "b3e7f19a4c6d2085e1f4a9c3b7d2e6089a4c1f7e5b3d8a2c";
 
@@ -893,6 +911,14 @@ mod tests {
                 price_initial_formatted: None,
                 price_final_cents: Some(1_100_000),
                 discount_percent: Some(0),
+                platforms: Some(Platforms {
+                    windows: true,
+                    mac: false,
+                    linux: true,
+                }),
+                steam_review_percent: Some(98),
+                steam_review_count: Some(394119),
+                steam_review_label: Some("압도적으로 긍정적".to_string()),
                 overview_version: CURRENT_OVERVIEW_VERSION,
                 fetch_status: "ok".to_string(),
                 fetched_at: now_unix_secs(),
@@ -956,6 +982,33 @@ mod tests {
         assert_eq!(portal2["metacritic_score"], 95);
         assert_eq!(portal2["price_formatted"], "₩ 11,000");
         assert_eq!(portal2["short_description"], "협동 퍼즐");
+        assert_eq!(portal2["platforms"]["windows"], true);
+        assert_eq!(portal2["steam_review_percent"], 98);
+        assert_eq!(portal2["steam_review_label"], "압도적으로 긍정적");
+    }
+
+    #[tokio::test]
+    async fn backlog_supports_custom_criteria_query_params() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backlog?demo=true&max_playtime_mins=150&dormant_days=1000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = response_json(resp).await;
+        assert_eq!(body["criteria"]["max_playtime_mins"], 150);
+        assert_eq!(body["criteria"]["dormant_days"], 1000);
+        // 12 unplayed + 8 under_150m + Portal(140m) + Isaac(legacy 0) = 22 (Witcher 3 at 810d & 620m excluded)
+        assert_eq!(body["stats"]["target_count"], 22);
+        assert_eq!(body["stats"]["under_one_hour_count"], 9);
+        assert_eq!(body["stats"]["dormant_over_year_count"], 2);
     }
 
     #[tokio::test]
@@ -975,6 +1028,14 @@ mod tests {
                 price_initial_formatted: None,
                 price_final_cents: Some(1_100_000),
                 discount_percent: Some(0),
+                platforms: Some(Platforms {
+                    windows: true,
+                    mac: false,
+                    linux: true,
+                }),
+                steam_review_percent: Some(98),
+                steam_review_count: Some(394119),
+                steam_review_label: Some("압도적으로 긍정적".to_string()),
                 overview_version: CURRENT_OVERVIEW_VERSION,
                 fetch_status: "ok".to_string(),
                 fetched_at: now_unix_secs(),
@@ -1048,6 +1109,8 @@ mod tests {
         assert!(sse_body.contains("\"cached\":true"));
         assert!(sse_body.contains("\"metacritic_score\":95"));
         assert!(sse_body.contains("\"short_description\":\"포탈 2 개요\""));
+        assert!(sse_body.contains("\"steam_review_percent\":98"));
+        assert!(sse_body.contains("\"windows\":true"));
         assert!(sse_body.contains("event: done"));
         assert!(sse_body.contains("\"loaded\":1"));
     }

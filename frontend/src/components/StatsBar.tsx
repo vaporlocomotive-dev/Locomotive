@@ -1,8 +1,9 @@
 import { Award, Clock, Gamepad, History, Library } from 'lucide-react';
-import type { BacklogGame, BacklogStats, BucketFilter } from '../types';
+import type { BacklogCriteria, BacklogGame, BacklogStats, BucketFilter } from '../types';
 
 interface StatsBarProps {
   stats: BacklogStats;
+  criteria: BacklogCriteria;
   games: BacklogGame[];
   activeBucket: BucketFilter;
   onSelectBucket: (bucket: BucketFilter) => void;
@@ -11,6 +12,7 @@ interface StatsBarProps {
 
 export function StatsBar({
   stats,
+  criteria,
   games,
   activeBucket,
   onSelectBucket,
@@ -40,10 +42,20 @@ export function StatsBar({
       ? `ring-2 ${color} border-transparent bg-slate-900`
       : 'border-slate-800 bg-slate-900/75 hover:border-slate-700';
 
+  const underLimitLabel =
+    criteria.max_playtime_mins === 60
+      ? '1시간 이하 (1~60분)'
+      : `${criteria.max_playtime_mins}분 이하 (1~${criteria.max_playtime_mins}분)`;
+  const dormantLabel =
+    criteria.dormant_days === 365
+      ? '1년 이상 미접속'
+      : `${criteria.dormant_days}일+ 미접속`;
+
   return (
     <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-5">
       <button
         type="button"
+        aria-pressed={activeBucket === 'all'}
         onClick={() => onSelectBucket('all')}
         className={`rounded-2xl border p-4 text-left transition ${cardRing('all', 'ring-sky-500/70')}`}
       >
@@ -68,6 +80,7 @@ export function StatsBar({
 
       <button
         type="button"
+        aria-pressed={activeBucket === 'unplayed'}
         onClick={() => onSelectBucket('unplayed')}
         className={`rounded-2xl border p-4 text-left transition ${cardRing('unplayed', 'ring-sky-400/70')}`}
       >
@@ -85,11 +98,12 @@ export function StatsBar({
 
       <button
         type="button"
+        aria-pressed={activeBucket === 'under_one_hour'}
         onClick={() => onSelectBucket('under_one_hour')}
         className={`rounded-2xl border p-4 text-left transition ${cardRing('under_one_hour', 'ring-amber-400/70')}`}
       >
         <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-          <span>1시간 이하 (1~60분)</span>
+          <span>{underLimitLabel}</span>
           <Clock className="h-4 w-4 text-amber-400" />
         </div>
         <div className="mt-2 flex items-baseline gap-2">
@@ -102,11 +116,12 @@ export function StatsBar({
 
       <button
         type="button"
+        aria-pressed={activeBucket === 'dormant_over_year'}
         onClick={() => onSelectBucket('dormant_over_year')}
         className={`rounded-2xl border p-4 text-left transition ${cardRing('dormant_over_year', 'ring-violet-400/70')}`}
       >
         <div className="flex items-center justify-between text-xs font-medium text-slate-400">
-          <span>1년 이상 미접속</span>
+          <span>{dormantLabel}</span>
           <History className="h-4 w-4 text-violet-400" />
         </div>
         <div className="mt-2 flex items-baseline gap-2">

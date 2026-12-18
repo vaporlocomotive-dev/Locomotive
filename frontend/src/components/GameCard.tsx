@@ -4,6 +4,7 @@ import type { BacklogGame } from '../types';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface GameCardProps {
@@ -39,8 +40,15 @@ export function GameCard({
 
   return (
     <article
+      tabIndex={0}
       onClick={() => onOpenDetail(game)}
-      className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border bg-slate-900/75 shadow-lg shadow-black/25 transition hover:-translate-y-0.5 hover:border-slate-700 ${
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onOpenDetail(game);
+        }
+      }}
+      className={`group flex cursor-pointer flex-col overflow-hidden rounded-2xl border bg-slate-900/75 shadow-lg shadow-black/25 outline-none transition hover:-translate-y-0.5 hover:border-slate-700 focus-visible:ring-2 focus-visible:ring-sky-500 ${
         isHidden
           ? 'border-slate-800/50 opacity-60'
           : isBookmarked
@@ -106,6 +114,16 @@ export function GameCard({
               마지막 플레이: {lastPlayedLabel}
             </p>
           )}
+
+          <div className="mt-2">
+            <ReviewAndPlatformBadges
+              reviewPercent={game.steam_review_percent}
+              reviewCount={game.steam_review_count}
+              reviewLabel={game.steam_review_label}
+              platforms={game.platforms}
+              compact
+            />
+          </div>
 
           {game.genres.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5">

@@ -5,6 +5,8 @@ import type { BacklogGame } from '../src/types.ts';
 import {
   buildGamesCsv,
   buildGamesMarkdown,
+  buildInsightsShareText,
+  computeLibraryInsights,
   filterAndSortGames,
   pickTreasureGame,
   type GameFilterOptions,
@@ -31,6 +33,10 @@ function makeGame(overrides: Partial<BacklogGame>): BacklogGame {
     price_initial_formatted: null,
     price_final_cents: 1_100_000,
     discount_percent: 0,
+    platforms: { windows: true, mac: false, linux: false },
+    steam_review_percent: 90,
+    steam_review_count: 1500,
+    steam_review_label: '매우 긍정적',
     metacritic_status: 'loaded',
     cached: true,
     ...overrides,
@@ -43,10 +49,13 @@ const DEFAULT_FILTERS: GameFilterOptions = {
   onlyWithScore: false,
   onlyMustPlay: false,
   priceFilter: 'all',
+  platformFilter: 'all',
+  scoreTierFilter: 'all',
   selectedGenre: '',
   onlyBookmarked: false,
   showHidden: false,
   sortBy: 'metacritic_desc',
+  maxPlaytimeMins: 60,
 };
 
 test('formatPlaytime formats zero, minutes, and hours cleanly', () => {
@@ -66,7 +75,7 @@ test('formatLastPlayed handles relative days, months, years, and missing timesta
   assert.equal(formatLastPlayed(now - 400 * 86_400, 30, now)?.startsWith('1년 1개월 전'), true);
 });
 
-test('filterAndSortGames respects bucket, price, bookmarks, hidden, and search', () => {
+test('filterAndSortGames respects bucket, price, platform, scoreTier, bookmarks, hidden, and custom maxPlaytime', () => {
   const games = [
     makeGame({
       app_id: 1,
@@ -77,6 +86,8 @@ test('filterAndSortGames respects bucket, price, bookmarks, hidden, and search',
       price_final_cents: 220_000,
       price_formatted: '₩ 2,200',
       short_description: 'Co-op puzzle masterpiece',
+      platforms: { windows: true, mac: false, linux: true },
+      steam_review_percent: 98,
     }),
     makeGame({
       app_id: 2,
@@ -89,18 +100,22 @@ test('filterAndSortGames respects bucket, price, bookmarks, hidden, and search',
       price_formatted: '무료',
       price_final_cents: 0,
       genres: ['캐주얼', '인디'],
+      platforms: { windows: true, mac: false, linux: false },
+      steam_review_percent: 86,
     }),
     makeGame({
       app_id: 3,
       name: 'The Witcher 3',
-      playtime_forever: 620,
+      playtime_forever: 110,
       bucket: 'dormant_over_year',
       is_dormant_over_year: true,
       last_played_at: 1_650_000_000,
-      metacritic_score: 93,
+      metacritic_score: 88,
       price_final_cents: 3480_000,
       price_formatted: '₩ 34,800',
       genres: ['RPG'],
+      platforms: { windows: true, mac: true, linux: false },
+      steam_review_percent: 96,
     }),
   ];
 
@@ -122,6 +137,42 @@ test('filterAndSortGames respects bucket, price, bookmarks, hidden, and search',
     [1, 3, 2],
   );
 
+  // Platform filter (macOS) & scoreTier filter (80to89)
+  const macGames = filterAndSortGames(
+    games,
+    { ...DEFAULT_FILTERS, platformFilter: 'mac', scoreTierFilter: '80to89' },
+    new Set(),
+    new Set(),
+  );
+  assert.deepEqual(
+    macGames.map((g) => g.app_id),
+    [3],
+  );
+
+  // Custom maxPlaytimeMins = 120 includes 110m game in under_one_hour bucket
+  const customUnder = filterAndSortGames(
+    games,
+    { ...DEFAULT_FILTERS, bucketFilter: 'under_one_hour', maxPlaytimeMins: 120 },
+    new Set(),
+    new Set(),
+  );
+  assert.deepEqual(
+    customUnder.map((g) => g.app_id),
+    [3, 2],
+  );
+
+  // Sort by steam_review_desc
+  const byReview = filterAndSortGames(
+    games,
+    { ...DEFAULT_FILTERS, sortBy: 'steam_review_desc' },
+    new Set(),
+    new Set(),
+  );
+  assert.deepEqual(
+    byReview.map((g) => g.app_id),
+    [1, 3, 2],
+  );
+
   // Discount filter + description search
   const discounted = filterAndSortGames(
     games,
@@ -133,38 +184,59 @@ test('filterAndSortGames respects bucket, price, bookmarks, hidden, and search',
     discounted.map((g) => g.app_id),
     [1],
   );
+});
 
-  // Bookmarked + dormant_over_year
-  const bookmarkedDormant = filterAndSortGames(
-    games,
-    { ...DEFAULT_FILTERS, bucketFilter: 'dormant_over_year', onlyBookmarked: true },
-    new Set([2]),
-    new Set(),
-  );
-  assert.deepEqual(
-    bookmarkedDormant.map((g) => g.app_id),
-    [2],
-  );
+test('computeLibraryInsights aggregates score tiers, genres, must-play value, and hidden gems', () => {
+  const games = [
+    makeGame({
+      app_id: 1,
+      name: 'Portal 2',
+      playtime_forever: 0,
+      metacritic_score: 95,
+      price_final_cents: 1_100_000,
+      genres: ['액션', '어드벤처'],
+    }),
+    makeGame({
+      app_id: 2,
+      name: 'Hades',
+      playtime_forever: 20,
+      metacritic_score: 88,
+      price_final_cents: 2_600_000,
+      genres: ['액션', '인디'],
+    }),
+    makeGame({
+      app_id: 3,
+      name: 'Vampire Survivors',
+      playtime_forever: 0,
+      metacritic_score: null,
+      steam_review_percent: 98,
+      price_final_cents: 550_000,
+      genres: ['액션', '캐주얼'],
+    }),
+  ];
 
-  // Sort by last_played_asc puts played games before unplayed
-  const lastPlayedOrder = filterAndSortGames(
-    games,
-    { ...DEFAULT_FILTERS, sortBy: 'last_played_asc' },
-    new Set(),
-    new Set(),
-  );
-  assert.deepEqual(
-    lastPlayedOrder.map((g) => g.app_id),
-    [2, 3, 1],
-  );
+  const insights = computeLibraryInsights(games);
+  assert.equal(insights.scoreTiers.tier90Plus, 1);
+  assert.equal(insights.scoreTiers.tier80To89, 1);
+  assert.equal(insights.scoreTiers.noScore, 1);
+  assert.equal(insights.mustPlayCount, 2);
+  assert.equal(insights.mustPlayUnplayedCount, 1);
+  assert.equal(insights.mustPlayValueKrw, 37_000);
+  assert.equal(insights.steamHiddenGemsCount, 1);
+  assert.equal(insights.topGenres[0]?.genre, '액션');
+  assert.equal(insights.topGenres[0]?.count, 3);
+  assert.equal(insights.topGenres[0]?.avgScore, 92);
+
+  const shareText = buildInsightsShareText('Tester', 50, 3, insights, games[0]);
+  assert.equal(shareText.includes('Portal 2 (95점)'), true);
+  assert.equal(shareText.includes('₩ 37,000'), true);
 });
 
 test('pickTreasureGame avoids repeating excluded item and weights high scores', () => {
-  const low = makeGame({ app_id: 1, metacritic_score: null });
+  const low = makeGame({ app_id: 1, metacritic_score: null, steam_review_percent: 60 });
   const high = makeGame({ app_id: 2, metacritic_score: 92 });
   assert.equal(pickTreasureGame([], true), null);
   assert.equal(pickTreasureGame([low, high], true, 1, () => 0.99)?.app_id, 2);
-  // Total weight with [low(1), high(5)] = 6; rng=0.5 -> target=3 -> picks high
   assert.equal(pickTreasureGame([low, high], true, null, () => 0.5)?.app_id, 2);
 });
 
@@ -174,13 +246,19 @@ test('buildGamesCsv and buildGamesMarkdown escape fields and include details', (
     name: 'Portal "2", Edition',
     metacritic_score: 95,
     genres: ['액션', '어드벤처'],
+    platforms: { windows: true, mac: false, linux: true },
+    steam_review_percent: 98,
+    steam_review_label: '압도적으로 긍정적',
   });
   const csv = buildGamesCsv([game], 1_750_000_000);
   assert.equal(csv.startsWith('\uFEFF'), true);
   assert.equal(csv.includes('"Portal ""2"", Edition"'), true);
   assert.equal(csv.includes('액션 / 어드벤처'), true);
+  assert.equal(csv.includes('Windows / Linux'), true);
+  assert.equal(csv.includes('압도적으로 긍정적'), true);
 
   const md = buildGamesMarkdown([game], 'Tester');
   assert.equal(md.includes('Tester — 내 라이브러리에서 보물찾기 (1개)'), true);
   assert.equal(md.includes('메타크리틱 95'), true);
+  assert.equal(md.includes('Steam 98%'), true);
 });

@@ -1,5 +1,6 @@
 import { useEffect, useState, type RefObject } from 'react';
 import {
+  BarChart3,
   Bookmark,
   Check,
   Copy,
@@ -11,14 +12,17 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
-import type { BucketFilter, SortOption, ViewMode } from '../types';
-import type { PriceFilter } from '../utils/games';
+import type { BacklogCriteria, BucketFilter, SortOption, ViewMode } from '../types';
+import type { PlatformFilter, PriceFilter, ScoreTierFilter } from '../utils/games';
 
 interface FilterBarProps {
   bucketFilter: BucketFilter;
   onBucketChange: (bucket: BucketFilter) => void;
+  criteria: BacklogCriteria;
+  onApplyCriteria: (criteria: BacklogCriteria) => void;
   totalCount: number;
   visibleCount: number;
   unplayedCount: number;
@@ -35,6 +39,10 @@ interface FilterBarProps {
   onToggleOnlyMustPlay: () => void;
   priceFilter: PriceFilter;
   onPriceFilterChange: (price: PriceFilter) => void;
+  platformFilter: PlatformFilter;
+  onPlatformFilterChange: (platform: PlatformFilter) => void;
+  scoreTierFilter: ScoreTierFilter;
+  onScoreTierFilterChange: (tier: ScoreTierFilter) => void;
   selectedGenre: string;
   onGenreChange: (genre: string) => void;
   availableGenres: string[];
@@ -44,6 +52,8 @@ interface FilterBarProps {
   hiddenCount: number;
   showHidden: boolean;
   onToggleShowHidden: () => void;
+  insightsOpen: boolean;
+  onToggleInsights: () => void;
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   onRefreshMetacritic: () => void;
@@ -54,9 +64,18 @@ interface FilterBarProps {
   onResetFilters: () => void;
 }
 
+const CRITERIA_PRESETS: { label: string; criteria: BacklogCriteria }[] = [
+  { label: '기본 (1시간 / 1년)', criteria: { max_playtime_mins: 60, dormant_days: 365 } },
+  { label: '환불 기준 (2시간 / 1년)', criteria: { max_playtime_mins: 120, dormant_days: 365 } },
+  { label: '반년 휴면 (1시간 / 180일)', criteria: { max_playtime_mins: 60, dormant_days: 180 } },
+  { label: '장기 방치 (1시간 / 2년)', criteria: { max_playtime_mins: 60, dormant_days: 730 } },
+];
+
 export function FilterBar({
   bucketFilter,
   onBucketChange,
+  criteria,
+  onApplyCriteria,
   totalCount,
   visibleCount,
   unplayedCount,
@@ -73,6 +92,10 @@ export function FilterBar({
   onToggleOnlyMustPlay,
   priceFilter,
   onPriceFilterChange,
+  platformFilter,
+  onPlatformFilterChange,
+  scoreTierFilter,
+  onScoreTierFilterChange,
   selectedGenre,
   onGenreChange,
   availableGenres,
@@ -82,6 +105,8 @@ export function FilterBar({
   hiddenCount,
   showHidden,
   onToggleShowHidden,
+  insightsOpen,
+  onToggleInsights,
   viewMode,
   onViewModeChange,
   onRefreshMetacritic,
@@ -92,6 +117,14 @@ export function FilterBar({
   onResetFilters,
 }: FilterBarProps) {
   const [copied, setCopied] = useState(false);
+  const [criteriaOpen, setCriteriaOpen] = useState(false);
+  const [draftPlaytime, setDraftPlaytime] = useState(String(criteria.max_playtime_mins));
+  const [draftDormantDays, setDraftDormantDays] = useState(String(criteria.dormant_days));
+
+  useEffect(() => {
+    setDraftPlaytime(String(criteria.max_playtime_mins));
+    setDraftDormantDays(String(criteria.dormant_days));
+  }, [criteria.max_playtime_mins, criteria.dormant_days]);
 
   useEffect(() => {
     if (!copied) return;
@@ -106,11 +139,27 @@ export function FilterBar({
     }
   };
 
+  const handleSubmitCriteria = () => {
+    const mins = Math.max(0, Math.min(600, Number(draftPlaytime) || 0));
+    const days = Math.max(30, Math.min(3650, Number(draftDormantDays) || 365));
+    onApplyCriteria({ max_playtime_mins: mins, dormant_days: days });
+    setCriteriaOpen(false);
+  };
+
+  const underLimitLabel =
+    criteria.max_playtime_mins === 60
+      ? '1시간 이하 (1~60분)'
+      : `${criteria.max_playtime_mins}분 이하 (1~${criteria.max_playtime_mins}분)`;
+  const dormantLabel =
+    criteria.dormant_days === 365
+      ? '1년 이상 미접속'
+      : `${criteria.dormant_days}일+ 미접속`;
+
   const tabs: { id: BucketFilter; label: string; count: number }[] = [
     { id: 'all', label: '전체 대상', count: totalCount },
     { id: 'unplayed', label: '미플레이 (0분)', count: unplayedCount },
-    { id: 'under_one_hour', label: '1시간 이하 (1~60분)', count: underOneHourCount },
-    { id: 'dormant_over_year', label: '1년 이상 미접속', count: dormantOverYearCount },
+    { id: 'under_one_hour', label: underLimitLabel, count: underOneHourCount },
+    { id: 'dormant_over_year', label: dormantLabel, count: dormantOverYearCount },
   ];
 
   const activeFilterChips: { label: string; onClear: () => void }[] = [];
@@ -142,6 +191,33 @@ export function FilterBar({
       onClear: () => onPriceFilterChange('all'),
     });
   }
+  if (platformFilter !== 'all') {
+    const platformLabels: Record<PlatformFilter, string> = {
+      all: '전체 OS',
+      windows: 'OS: Windows',
+      mac: 'OS: macOS',
+      linux: 'OS: Linux',
+    };
+    activeFilterChips.push({
+      label: platformLabels[platformFilter],
+      onClear: () => onPlatformFilterChange('all'),
+    });
+  }
+  if (scoreTierFilter !== 'all') {
+    const tierLabels: Record<ScoreTierFilter, string> = {
+      all: '전체 점수',
+      '90plus': '메타 90점+',
+      '80to89': '메타 80~89점',
+      '75to79': '메타 75~79점',
+      '50to74': '메타 50~74점',
+      under50: '메타 50점 미만',
+      no_score: '메타 미등록',
+    };
+    activeFilterChips.push({
+      label: tierLabels[scoreTierFilter],
+      onClear: () => onScoreTierFilterChange('all'),
+    });
+  }
   if (onlyWithScore) {
     activeFilterChips.push({ label: '점수 있음만', onClear: onToggleOnlyWithScore });
   }
@@ -165,6 +241,7 @@ export function FilterBar({
               <button
                 key={tab.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onBucketChange(tab.id)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                   active
@@ -194,6 +271,36 @@ export function FilterBar({
           >
             <Dices className="h-3.5 w-3.5" />
             <span>보물 뽑기</span>
+          </button>
+
+          <button
+            type="button"
+            aria-expanded={insightsOpen}
+            onClick={onToggleInsights}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              insightsOpen
+                ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                : 'border-slate-700/80 bg-slate-800 text-slate-200 hover:border-slate-600'
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">리포트</span>
+          </button>
+
+          <button
+            type="button"
+            aria-expanded={criteriaOpen}
+            onClick={() => setCriteriaOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              criteriaOpen ||
+              criteria.max_playtime_mins !== 60 ||
+              criteria.dormant_days !== 365
+                ? 'border-violet-400/50 bg-violet-500/15 text-violet-200'
+                : 'border-slate-700/80 bg-slate-800 text-slate-200 hover:border-slate-600'
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">기준 설정</span>
           </button>
 
           <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950/70 p-1">
@@ -268,6 +375,68 @@ export function FilterBar({
         </div>
       </div>
 
+      {criteriaOpen && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-500/30 bg-violet-950/20 p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 font-semibold text-violet-200">프리셋:</span>
+            {CRITERIA_PRESETS.map((preset) => {
+              const isCurrent =
+                criteria.max_playtime_mins === preset.criteria.max_playtime_mins &&
+                criteria.dormant_days === preset.criteria.dormant_days;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    onApplyCriteria(preset.criteria);
+                    setCriteriaOpen(false);
+                  }}
+                  className={`rounded-lg border px-2.5 py-1 font-medium transition ${
+                    isCurrent
+                      ? 'border-violet-400 bg-violet-400/20 text-violet-100'
+                      : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-violet-400/50'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-slate-300">
+              <span>최대 플레이타임(분)</span>
+              <input
+                type="number"
+                min={0}
+                max={600}
+                value={draftPlaytime}
+                onChange={(e) => setDraftPlaytime(e.target.value)}
+                className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white outline-none focus:border-violet-400"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300">
+              <span>미접속 기간(일)</span>
+              <input
+                type="number"
+                min={30}
+                max={3650}
+                value={draftDormantDays}
+                onChange={(e) => setDraftDormantDays(e.target.value)}
+                className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white outline-none focus:border-violet-400"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleSubmitCriteria}
+              className="rounded-lg bg-violet-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-violet-300"
+            >
+              적용
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative min-w-52 flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
@@ -299,6 +468,7 @@ export function FilterBar({
         >
           <option value="metacritic_desc">메타크리틱 높은 순</option>
           <option value="metacritic_asc">메타크리틱 낮은 순</option>
+          <option value="steam_review_desc">Steam 평가 높은 순</option>
           <option value="price_desc">가격 높은 순</option>
           <option value="price_asc">가격 낮은 순</option>
           <option value="last_played_asc">오래 안 한 순</option>
@@ -333,8 +503,21 @@ export function FilterBar({
           <option value="discounted">할인 중</option>
         </select>
 
+        <select
+          value={platformFilter}
+          onChange={(e) => onPlatformFilterChange(e.target.value as PlatformFilter)}
+          aria-label="플랫폼 필터"
+          className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 text-xs font-medium text-slate-200 outline-none focus:border-sky-500"
+        >
+          <option value="all">전체 OS</option>
+          <option value="windows">Windows</option>
+          <option value="mac">macOS</option>
+          <option value="linux">Linux</option>
+        </select>
+
         <button
           type="button"
+          aria-pressed={onlyWithScore}
           onClick={onToggleOnlyWithScore}
           className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
             onlyWithScore
@@ -347,6 +530,7 @@ export function FilterBar({
 
         <button
           type="button"
+          aria-pressed={onlyMustPlay}
           onClick={onToggleOnlyMustPlay}
           className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
             onlyMustPlay
@@ -359,6 +543,7 @@ export function FilterBar({
 
         <button
           type="button"
+          aria-pressed={onlyBookmarked}
           onClick={onToggleOnlyBookmarked}
           className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
             onlyBookmarked
@@ -373,6 +558,7 @@ export function FilterBar({
         {hiddenCount > 0 && (
           <button
             type="button"
+            aria-pressed={showHidden}
             onClick={onToggleShowHidden}
             className={`inline-flex items-center gap-1 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
               showHidden

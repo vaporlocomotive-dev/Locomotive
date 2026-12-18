@@ -27,6 +27,28 @@ pub enum MetacriticStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Platforms {
+    pub windows: bool,
+    pub mac: bool,
+    pub linux: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BacklogCriteria {
+    pub max_playtime_mins: u32,
+    pub dormant_days: u32,
+}
+
+impl Default for BacklogCriteria {
+    fn default() -> Self {
+        Self {
+            max_playtime_mins: 60,
+            dormant_days: 365,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacklogGame {
     pub app_id: u32,
@@ -48,6 +70,10 @@ pub struct BacklogGame {
     pub price_initial_formatted: Option<String>,
     pub price_final_cents: Option<i64>,
     pub discount_percent: Option<u8>,
+    pub platforms: Option<Platforms>,
+    pub steam_review_percent: Option<u8>,
+    pub steam_review_count: Option<u32>,
+    pub steam_review_label: Option<String>,
     pub metacritic_status: MetacriticStatus,
     pub cached: bool,
 }
@@ -66,6 +92,7 @@ pub struct BacklogStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacklogResponse {
     pub player: PlayerProfile,
+    pub criteria: BacklogCriteria,
     pub stats: BacklogStats,
     pub games: Vec<BacklogGame>,
     pub pending_app_ids: Vec<u32>,
@@ -121,6 +148,10 @@ pub struct MetacriticItemEvent {
     pub price_initial_formatted: Option<String>,
     pub price_final_cents: Option<i64>,
     pub discount_percent: Option<u8>,
+    pub platforms: Option<Platforms>,
+    pub steam_review_percent: Option<u8>,
+    pub steam_review_count: Option<u32>,
+    pub steam_review_label: Option<String>,
     pub status: MetacriticStatus,
     pub cached: bool,
     pub completed: usize,

@@ -4,6 +4,7 @@ import type { BacklogGame } from '../types';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface GameTableProps {
@@ -34,6 +35,7 @@ export function GameTable({
               <th className="px-4 py-3">게임 &amp; 개요</th>
               <th className="px-4 py-3">플레이 시간</th>
               <th className="px-4 py-3">메타크리틱</th>
+              <th className="hidden px-4 py-3 xl:table-cell">Steam 평가</th>
               <th className="px-4 py-3">가격</th>
               <th className="hidden px-4 py-3 sm:table-cell">장르</th>
               <th className="hidden px-4 py-3 lg:table-cell">출시일</th>
@@ -107,6 +109,15 @@ export function GameTable({
                       url={game.metacritic_url}
                       status={game.metacritic_status}
                       size="sm"
+                    />
+                  </td>
+                  <td className="hidden px-4 py-3 whitespace-nowrap xl:table-cell">
+                    <ReviewAndPlatformBadges
+                      reviewPercent={game.steam_review_percent}
+                      reviewCount={game.steam_review_count}
+                      reviewLabel={game.steam_review_label}
+                      platforms={game.platforms}
+                      compact
                     />
                   </td>
                   <td className="px-4 py-3 whitespace-nowrap">

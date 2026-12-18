@@ -7,13 +7,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::error::AppError;
-use crate::models::PlayerProfile;
+use crate::models::{Platforms, PlayerProfile};
 
 pub const OK_TTL_SECS: i64 = 30 * 86_400;
 pub const DISCOUNT_TTL_SECS: i64 = 86_400;
 pub const NO_SCORE_TTL_SECS: i64 = 7 * 86_400;
 pub const PLAYER_TTL_SECS: i64 = 3_600;
-pub const CURRENT_OVERVIEW_VERSION: i64 = 1;
+pub const CURRENT_OVERVIEW_VERSION: i64 = 2;
 const MAX_OPENID_NONCE_ROWS: i64 = 4_096;
 
 #[derive(Debug, Clone)]
@@ -34,6 +34,10 @@ pub struct CachedMetacritic {
     pub price_initial_formatted: Option<String>,
     pub price_final_cents: Option<i64>,
     pub discount_percent: Option<u8>,
+    pub platforms: Option<Platforms>,
+    pub steam_review_percent: Option<u8>,
+    pub steam_review_count: Option<u32>,
+    pub steam_review_label: Option<String>,
     pub overview_version: i64,
     pub fetch_status: String,
     pub fetched_at: i64,
@@ -106,6 +110,12 @@ impl Db {
                 price_initial_formatted TEXT,
                 price_final_cents INTEGER,
                 discount_percent INTEGER,
+                platforms_windows INTEGER,
+                platforms_mac INTEGER,
+                platforms_linux INTEGER,
+                steam_review_percent INTEGER,
+                steam_review_count INTEGER,
+                steam_review_label TEXT,
                 overview_version INTEGER NOT NULL DEFAULT 0,
                 fetch_status TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL
@@ -133,6 +143,12 @@ impl Db {
             ("price_initial_formatted", "TEXT"),
             ("price_final_cents", "INTEGER"),
             ("discount_percent", "INTEGER"),
+            ("platforms_windows", "INTEGER"),
+            ("platforms_mac", "INTEGER"),
+            ("platforms_linux", "INTEGER"),
+            ("steam_review_percent", "INTEGER"),
+            ("steam_review_count", "INTEGER"),
+            ("steam_review_label", "TEXT"),
             ("overview_version", "INTEGER NOT NULL DEFAULT 0"),
         ];
 
@@ -190,7 +206,7 @@ impl Db {
 
         for chunk in app_ids.chunks(500) {
             let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-                "SELECT app_id, metacritic_score, metacritic_url, genres_json, release_date, short_description, is_free, price_formatted, price_initial_formatted, price_final_cents, discount_percent, overview_version, fetch_status, fetched_at FROM metacritic_cache WHERE app_id IN (",
+                "SELECT app_id, metacritic_score, metacritic_url, genres_json, release_date, short_description, is_free, price_formatted, price_initial_formatted, price_final_cents, discount_percent, platforms_windows, platforms_mac, platforms_linux, steam_review_percent, steam_review_count, steam_review_label, overview_version, fetch_status, fetched_at FROM metacritic_cache WHERE app_id IN (",
             );
             let mut separated = qb.separated(", ");
             for &app_id in chunk {
@@ -242,6 +258,25 @@ impl Db {
                 let price_formatted: Option<String> = row.get("price_formatted");
                 let price_initial_formatted: Option<String> = row.get("price_initial_formatted");
                 let price_final_cents: Option<i64> = row.get("price_final_cents");
+                let win_raw: Option<i64> = row.get("platforms_windows");
+                let mac_raw: Option<i64> = row.get("platforms_mac");
+                let linux_raw: Option<i64> = row.get("platforms_linux");
+                let platforms = if win_raw.is_some() || mac_raw.is_some() || linux_raw.is_some() {
+                    Some(Platforms {
+                        windows: win_raw.unwrap_or(0) != 0,
+                        mac: mac_raw.unwrap_or(0) != 0,
+                        linux: linux_raw.unwrap_or(0) != 0,
+                    })
+                } else {
+                    None
+                };
+                let steam_review_percent = row
+                    .get::<Option<i64>, _>("steam_review_percent")
+                    .and_then(|v| u8::try_from(v).ok());
+                let steam_review_count = row
+                    .get::<Option<i64>, _>("steam_review_count")
+                    .and_then(|v| u32::try_from(v).ok());
+                let steam_review_label: Option<String> = row.get("steam_review_label");
 
                 results.insert(
                     app_id,
@@ -257,6 +292,10 @@ impl Db {
                         price_initial_formatted,
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
                         overview_version,
                         fetch_status,
                         fetched_at,
@@ -284,11 +323,17 @@ impl Db {
                 price_initial_formatted,
                 price_final_cents,
                 discount_percent,
+                platforms_windows,
+                platforms_mac,
+                platforms_linux,
+                steam_review_percent,
+                steam_review_count,
+                steam_review_label,
                 overview_version,
                 fetch_status,
                 fetched_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(app_id) DO UPDATE SET
                 metacritic_score = excluded.metacritic_score,
                 metacritic_url = excluded.metacritic_url,
@@ -300,6 +345,12 @@ impl Db {
                 price_initial_formatted = excluded.price_initial_formatted,
                 price_final_cents = excluded.price_final_cents,
                 discount_percent = excluded.discount_percent,
+                platforms_windows = excluded.platforms_windows,
+                platforms_mac = excluded.platforms_mac,
+                platforms_linux = excluded.platforms_linux,
+                steam_review_percent = excluded.steam_review_percent,
+                steam_review_count = excluded.steam_review_count,
+                steam_review_label = excluded.steam_review_label,
                 overview_version = excluded.overview_version,
                 fetch_status = excluded.fetch_status,
                 fetched_at = excluded.fetched_at
@@ -316,6 +367,12 @@ impl Db {
         .bind(&entry.price_initial_formatted)
         .bind(entry.price_final_cents)
         .bind(entry.discount_percent.map(i64::from))
+        .bind(entry.platforms.map(|p| i64::from(p.windows)))
+        .bind(entry.platforms.map(|p| i64::from(p.mac)))
+        .bind(entry.platforms.map(|p| i64::from(p.linux)))
+        .bind(entry.steam_review_percent.map(i64::from))
+        .bind(entry.steam_review_count.map(i64::from))
+        .bind(&entry.steam_review_label)
         .bind(entry.overview_version)
         .bind(&entry.fetch_status)
         .bind(entry.fetched_at)
@@ -540,6 +597,14 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(1_100_000),
             discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: false,
+                linux: true,
+            }),
+            steam_review_percent: Some(98),
+            steam_review_count: Some(394119),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "ok".to_string(),
             fetched_at: now - 100,
@@ -556,6 +621,10 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(0),
             discount_percent: Some(0),
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "no_score".to_string(),
             fetched_at: now - NO_SCORE_TTL_SECS - 1,
@@ -572,7 +641,11 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
-            overview_version: 0,
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
+            overview_version: 1,
             fetch_status: "ok".to_string(),
             fetched_at: now - 10,
         };
@@ -588,6 +661,14 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(550_000),
             discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: true,
+                linux: false,
+            }),
+            steam_review_percent: Some(99),
+            steam_review_count: Some(250000),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "no_score".to_string(),
             fetched_at: now - 60,
@@ -637,6 +718,10 @@ mod tests {
             price_initial_formatted: Some("₩ 11,000".to_string()),
             price_final_cents: Some(220_000),
             discount_percent: Some(80),
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "ok".to_string(),
             fetched_at: now - DISCOUNT_TTL_SECS - 1,

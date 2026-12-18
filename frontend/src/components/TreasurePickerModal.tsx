@@ -5,6 +5,7 @@ import type { BacklogGame } from '../types';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface TreasurePickerModalProps {
@@ -170,6 +171,13 @@ export function TreasurePickerModal({
                     </span>
                   )}
                 </div>
+
+                <ReviewAndPlatformBadges
+                  reviewPercent={game.steam_review_percent}
+                  reviewCount={game.steam_review_count}
+                  reviewLabel={game.steam_review_label}
+                  platforms={game.platforms}
+                />
 
                 {game.genres.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">

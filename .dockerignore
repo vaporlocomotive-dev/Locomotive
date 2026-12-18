@@ -1,0 +1,14 @@
+target/
+backend/target/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+.git/
+.env
+.env.*
+backend/.env
+backend/.env.*
+backend/data/
+*.db*
+*.log
+.DS_Store

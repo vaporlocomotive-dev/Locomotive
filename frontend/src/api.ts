@@ -70,6 +70,8 @@ export interface FetchBacklogParams {
   input?: string;
   demo?: boolean;
   refreshCache?: boolean;
+  maxPlaytimeMins?: number;
+  dormantDays?: number;
 }
 
 export function fetchBacklog(params: FetchBacklogParams): Promise<BacklogResponse> {
@@ -78,6 +80,12 @@ export function fetchBacklog(params: FetchBacklogParams): Promise<BacklogRespons
   if (params.input) search.set('input', params.input);
   if (params.demo) search.set('demo', 'true');
   if (params.refreshCache) search.set('refresh_cache', 'true');
+  if (params.maxPlaytimeMins !== undefined) {
+    search.set('max_playtime_mins', String(params.maxPlaytimeMins));
+  }
+  if (params.dormantDays !== undefined) {
+    search.set('dormant_days', String(params.dormantDays));
+  }
 
   const qs = search.toString();
   return requestJson<BacklogResponse>(`/api/backlog${qs ? `?${qs}` : ''}`);

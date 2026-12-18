@@ -17,10 +17,13 @@ import { GameCard } from './components/GameCard';
 import { GameDetailModal } from './components/GameDetailModal';
 import { GameTable } from './components/GameTable';
 import { Header } from './components/Header';
+import { InsightsPanel } from './components/InsightsPanel';
 import { ProgressBanner } from './components/ProgressBanner';
 import { StatsBar } from './components/StatsBar';
+import { ToastBanner } from './components/ToastBanner';
 import { TreasurePickerModal } from './components/TreasurePickerModal';
 import type {
+  BacklogCriteria,
   BacklogResponse,
   BucketFilter,
   ConfigResponse,
@@ -33,7 +36,9 @@ import {
   buildGamesMarkdown,
   filterAndSortGames,
   pickTreasureGame,
+  type PlatformFilter,
   type PriceFilter,
+  type ScoreTierFilter,
 } from './utils/games';
 import {
   loadAccountPrefs,
@@ -48,6 +53,18 @@ import {
 import { resolveAuthErrorMessage } from './utils/url';
 
 const PAGE_SIZE = 48;
+
+const DEFAULT_CRITERIA: BacklogCriteria = {
+  max_playtime_mins: 60,
+  dormant_days: 365,
+};
+
+function parsePositiveIntParam(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) return undefined;
+  return parsed;
+}
 
 export function App() {
   const [config, setConfig] = useState<ConfigResponse | null>(null);
@@ -86,11 +103,21 @@ export function App() {
   const [onlyWithScore, setOnlyWithScore] = useState(false);
   const [onlyMustPlay, setOnlyMustPlay] = useState(false);
   const [priceFilter, setPriceFilter] = useState<PriceFilter>('all');
+  const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
+  const [scoreTierFilter, setScoreTierFilter] = useState<ScoreTierFilter>('all');
   const [selectedGenre, setSelectedGenre] = useState('');
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  const [insightsOpen, setInsightsOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>(() => loadViewMode());
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+
+  // Toast with optional Undo
+  const [toast, setToast] = useState<{
+    message: string;
+    undoLabel?: string;
+    onUndo?: () => void;
+  } | null>(null);
 
   // Modals
   const [detailAppId, setDetailAppId] = useState<number | null>(null);
@@ -127,9 +154,62 @@ export function App() {
     onlyWithScore,
     onlyMustPlay,
     priceFilter,
+    platformFilter,
+    scoreTierFilter,
     selectedGenre,
     onlyBookmarked,
     showHidden,
+  ]);
+
+  // Sync key URL parameters so refreshed/shared views restore the same target & filters.
+  useEffect(() => {
+    if (initializing) return;
+    const url = new URL(window.location.href);
+    const params = url.searchParams;
+
+    params.delete('demo');
+    params.delete('steam_id');
+    params.delete('max_playtime_mins');
+    params.delete('dormant_days');
+    params.delete('bucket');
+    params.delete('genre');
+    params.delete('sort');
+    params.delete('q');
+    params.delete('platform');
+
+    if (backlog) {
+      if (backlog.player.is_demo) {
+        params.set('demo', 'true');
+      } else if (!authenticated || lastQuery?.steamId || lastQuery?.input) {
+        params.set('steam_id', backlog.player.steam_id);
+      }
+
+      if (backlog.criteria.max_playtime_mins !== DEFAULT_CRITERIA.max_playtime_mins) {
+        params.set('max_playtime_mins', String(backlog.criteria.max_playtime_mins));
+      }
+      if (backlog.criteria.dormant_days !== DEFAULT_CRITERIA.dormant_days) {
+        params.set('dormant_days', String(backlog.criteria.dormant_days));
+      }
+      if (bucketFilter !== 'all') params.set('bucket', bucketFilter);
+      if (selectedGenre) params.set('genre', selectedGenre);
+      if (sortBy !== 'metacritic_desc') params.set('sort', sortBy);
+      if (searchQuery.trim()) params.set('q', searchQuery.trim());
+      if (platformFilter !== 'all') params.set('platform', platformFilter);
+    }
+
+    const nextSearch = params.toString();
+    const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+    window.history.replaceState({}, '', nextUrl);
+  }, [
+    authenticated,
+    backlog,
+    bucketFilter,
+    initializing,
+    lastQuery,
+    platformFilter,
+    searchQuery,
+    selectedGenre,
+    sortBy,
   ]);
 
   // Keyboard shortcut: `/` focuses the search box when no modal is open.
@@ -180,6 +260,16 @@ export function App() {
           : existing.price_initial_formatted,
         price_final_cents: isAuthoritative ? event.price_final_cents : existing.price_final_cents,
         discount_percent: isAuthoritative ? event.discount_percent : existing.discount_percent,
+        platforms: isAuthoritative ? event.platforms : existing.platforms,
+        steam_review_percent: isAuthoritative
+          ? event.steam_review_percent
+          : existing.steam_review_percent,
+        steam_review_count: isAuthoritative
+          ? event.steam_review_count
+          : existing.steam_review_count,
+        steam_review_label: isAuthoritative
+          ? event.steam_review_label
+          : existing.steam_review_label,
         metacritic_status: event.status,
         cached: event.cached,
       };
@@ -283,7 +373,7 @@ export function App() {
   );
 
   const loadBacklog = useCallback(
-    async (params: FetchBacklogParams) => {
+    async (params: FetchBacklogParams, preserveUiFilters = false) => {
       stopActiveStream();
       const myLoadGen = ++backlogGenRef.current;
 
@@ -315,14 +405,18 @@ export function App() {
           }),
         );
 
-        setBucketFilter('all');
-        setSearchQuery('');
-        setSelectedGenre('');
-        setPriceFilter('all');
-        setOnlyWithScore(false);
-        setOnlyMustPlay(false);
-        setOnlyBookmarked(false);
-        setShowHidden(false);
+        if (!preserveUiFilters) {
+          setBucketFilter('all');
+          setSearchQuery('');
+          setSelectedGenre('');
+          setPriceFilter('all');
+          setPlatformFilter('all');
+          setScoreTierFilter('all');
+          setOnlyWithScore(false);
+          setOnlyMustPlay(false);
+          setOnlyBookmarked(false);
+          setShowHidden(false);
+        }
 
         if (data.pending_app_ids.length > 0) {
           void startMetacriticStream(data.pending_app_ids, Boolean(params.refreshCache));
@@ -357,11 +451,53 @@ export function App() {
       const url = new URL(window.location.href);
       const authError = url.searchParams.get('auth_error');
       const connected = url.searchParams.get('connected');
+      const demoParam = url.searchParams.get('demo') === 'true';
+      const steamIdParam = url.searchParams.get('steam_id');
+      const maxPlaytimeMins = parsePositiveIntParam(url.searchParams.get('max_playtime_mins'));
+      const dormantDays = parsePositiveIntParam(url.searchParams.get('dormant_days'));
+
+      const initialBucket = url.searchParams.get('bucket');
+      const initialGenre = url.searchParams.get('genre');
+      const initialSort = url.searchParams.get('sort');
+      const initialQuery = url.searchParams.get('q');
+      const initialPlatform = url.searchParams.get('platform');
 
       if (authError || connected) {
         url.searchParams.delete('auth_error');
         url.searchParams.delete('connected');
         window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+
+      if (
+        initialBucket === 'all' ||
+        initialBucket === 'unplayed' ||
+        initialBucket === 'under_one_hour' ||
+        initialBucket === 'dormant_over_year'
+      ) {
+        setBucketFilter(initialBucket);
+      }
+      if (initialGenre) setSelectedGenre(initialGenre);
+      if (
+        initialSort === 'metacritic_desc' ||
+        initialSort === 'metacritic_asc' ||
+        initialSort === 'steam_review_desc' ||
+        initialSort === 'price_desc' ||
+        initialSort === 'price_asc' ||
+        initialSort === 'last_played_asc' ||
+        initialSort === 'playtime_asc' ||
+        initialSort === 'playtime_desc' ||
+        initialSort === 'name_asc'
+      ) {
+        setSortBy(initialSort);
+      }
+      if (initialQuery) setSearchQuery(initialQuery);
+      if (
+        initialPlatform === 'all' ||
+        initialPlatform === 'windows' ||
+        initialPlatform === 'mac' ||
+        initialPlatform === 'linux'
+      ) {
+        setPlatformFilter(initialPlatform);
       }
 
       try {
@@ -374,8 +510,12 @@ export function App() {
         const authErrorMessage = resolveAuthErrorMessage(authError);
         if (authErrorMessage) {
           setErrorState({ code: 'AUTH_ERROR', message: authErrorMessage });
+        } else if (demoParam) {
+          await loadBacklog({ demo: true, maxPlaytimeMins, dormantDays }, true);
+        } else if (steamIdParam) {
+          await loadBacklog({ steamId: steamIdParam, maxPlaytimeMins, dormantDays }, true);
         } else if (me.authenticated || connected === '1') {
-          await loadBacklog({});
+          await loadBacklog({ maxPlaytimeMins, dormantDays }, true);
         }
       } catch (err) {
         if (!active) return;
@@ -413,35 +553,73 @@ export function App() {
 
   const toggleBookmark = useCallback(
     (appId: number) => {
+      const gameName = backlog?.games.find((g) => g.app_id === appId)?.name ?? '게임';
       setBookmarkedIds((prev) => {
         const next = new Set(prev);
-        if (next.has(appId)) {
-          next.delete(appId);
-        } else {
+        const added = !next.has(appId);
+        if (added) {
           next.add(appId);
+        } else {
+          next.delete(appId);
         }
         persistPrefs(next, hiddenIds);
+        setToast({
+          message: added
+            ? `'${gameName}'을(를) 보물함에 담았습니다.`
+            : `'${gameName}'을(를) 보물함에서 제거했습니다.`,
+        });
         return next;
       });
     },
-    [hiddenIds, persistPrefs],
+    [backlog?.games, hiddenIds, persistPrefs],
   );
 
   const toggleHidden = useCallback(
     (appId: number) => {
+      const gameName = backlog?.games.find((g) => g.app_id === appId)?.name ?? '게임';
       setHiddenIds((prev) => {
         const next = new Set(prev);
-        if (next.has(appId)) {
-          next.delete(appId);
-        } else {
+        const hid = !next.has(appId);
+        if (hid) {
           next.add(appId);
+        } else {
+          next.delete(appId);
         }
         persistPrefs(bookmarkedIds, next);
+        if (hid) {
+          setToast({
+            message: `'${gameName}'을(를) 목록에서 숨겼습니다.`,
+            undoLabel: '실행 취소',
+            onUndo: () => {
+              setHiddenIds((curr) => {
+                const restored = new Set(curr);
+                restored.delete(appId);
+                persistPrefs(bookmarkedIds, restored);
+                return restored;
+              });
+            },
+          });
+        } else {
+          setToast({ message: `'${gameName}' 숨김을 해제했습니다.` });
+        }
         return next;
       });
     },
-    [bookmarkedIds, persistPrefs],
+    [backlog?.games, bookmarkedIds, persistPrefs],
   );
+
+  const handleApplyCriteria = (nextCriteria: BacklogCriteria) => {
+    const baseQuery: FetchBacklogParams =
+      lastQuery ?? (backlog?.player.is_demo ? { demo: true } : {});
+    void loadBacklog(
+      {
+        ...baseQuery,
+        maxPlaytimeMins: nextCriteria.max_playtime_mins,
+        dormantDays: nextCriteria.dormant_days,
+      },
+      true,
+    );
+  };
 
   const handleCancelStream = () => {
     stopActiveStream();
@@ -483,10 +661,13 @@ export function App() {
         onlyWithScore,
         onlyMustPlay,
         priceFilter,
+        platformFilter,
+        scoreTierFilter,
         selectedGenre,
         onlyBookmarked,
         showHidden,
         sortBy,
+        maxPlaytimeMins: backlog.criteria.max_playtime_mins,
       },
       bookmarkedIds,
       hiddenIds,
@@ -499,7 +680,9 @@ export function App() {
     onlyBookmarked,
     onlyMustPlay,
     onlyWithScore,
+    platformFilter,
     priceFilter,
+    scoreTierFilter,
     searchQuery,
     selectedGenre,
     showHidden,
@@ -534,7 +717,11 @@ export function App() {
 
   const handleExportCsv = () => {
     if (!backlog || visibleGames.length === 0) return;
-    const csv = buildGamesCsv(visibleGames);
+    const csv = buildGamesCsv(
+      visibleGames,
+      undefined,
+      backlog.criteria.max_playtime_mins,
+    );
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -544,6 +731,7 @@ export function App() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+    setToast({ message: `${visibleGames.length}개 게임 목록을 CSV로 저장했습니다.` });
   };
 
   const handleCopyMarkdown = async (): Promise<boolean> => {
@@ -551,6 +739,7 @@ export function App() {
     const markdown = buildGamesMarkdown(visibleGames, backlog.player.persona_name);
     try {
       await navigator.clipboard.writeText(markdown);
+      setToast({ message: '마크다운 목록을 클립보드에 복사했습니다.' });
       return true;
     } catch {
       return false;
@@ -565,6 +754,7 @@ export function App() {
     setLastQuery(null);
     setDetailAppId(null);
     setTreasureModalOpen(false);
+    setInsightsOpen(false);
   };
 
   const handleLogout = async () => {
@@ -577,6 +767,7 @@ export function App() {
     setLastQuery(null);
     setDetailAppId(null);
     setTreasureModalOpen(false);
+    setInsightsOpen(false);
   };
 
   const handleResetFilters = () => {
@@ -584,6 +775,8 @@ export function App() {
     setSearchQuery('');
     setSelectedGenre('');
     setPriceFilter('all');
+    setPlatformFilter('all');
+    setScoreTierFilter('all');
     setOnlyWithScore(false);
     setOnlyMustPlay(false);
     setOnlyBookmarked(false);
@@ -645,6 +838,7 @@ export function App() {
           <div className="space-y-5">
             <StatsBar
               stats={backlog.stats}
+              criteria={backlog.criteria}
               games={backlog.games}
               activeBucket={bucketFilter}
               onSelectBucket={setBucketFilter}
@@ -665,6 +859,8 @@ export function App() {
             <FilterBar
               bucketFilter={bucketFilter}
               onBucketChange={setBucketFilter}
+              criteria={backlog.criteria}
+              onApplyCriteria={handleApplyCriteria}
               totalCount={backlog.stats.target_count}
               visibleCount={visibleGames.length}
               unplayedCount={backlog.stats.unplayed_count}
@@ -681,6 +877,10 @@ export function App() {
               onToggleOnlyMustPlay={() => setOnlyMustPlay((v) => !v)}
               priceFilter={priceFilter}
               onPriceFilterChange={setPriceFilter}
+              platformFilter={platformFilter}
+              onPlatformFilterChange={setPlatformFilter}
+              scoreTierFilter={scoreTierFilter}
+              onScoreTierFilterChange={setScoreTierFilter}
               selectedGenre={selectedGenre}
               onGenreChange={setSelectedGenre}
               availableGenres={availableGenres}
@@ -690,6 +890,8 @@ export function App() {
               hiddenCount={hiddenIds.size}
               showHidden={showHidden}
               onToggleShowHidden={() => setShowHidden((v) => !v)}
+              insightsOpen={insightsOpen}
+              onToggleInsights={() => setInsightsOpen((v) => !v)}
               viewMode={viewMode}
               onViewModeChange={setViewMode}
               onRefreshMetacritic={() =>
@@ -705,13 +907,26 @@ export function App() {
               onResetFilters={handleResetFilters}
             />
 
+            {insightsOpen && (
+              <InsightsPanel
+                personaName={backlog.player.persona_name}
+                totalOwnedGames={backlog.stats.total_owned_games}
+                targetCount={backlog.stats.target_count}
+                games={backlog.games}
+                activeScoreTier={scoreTierFilter}
+                selectedGenre={selectedGenre}
+                onSelectScoreTier={setScoreTierFilter}
+                onSelectGenre={setSelectedGenre}
+              />
+            )}
+
             {backlog.games.length === 0 ? (
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 px-6 py-16 text-center">
                 <h3 className="text-base font-bold text-white">
-                  미플레이, 1시간 이하 또는 1년 이상 미접속 게임이 없습니다
+                  현재 조건에 해당하는 게임이 없습니다
                 </h3>
                 <p className="mt-1 text-xs text-slate-400">
-                  모든 보유 게임을 최근 1년 이내에 1시간 이상 플레이하셨네요!
+                  상단의 &ldquo;기준 설정&rdquo;에서 플레이타임 또는 미접속 기간 조건을 조정해 보세요.
                 </p>
               </div>
             ) : visibleGames.length === 0 ? (
@@ -795,6 +1010,13 @@ export function App() {
         onClose={() => setTreasureModalOpen(false)}
         onOpenDetail={(g) => setDetailAppId(g.app_id)}
         onToggleBookmark={toggleBookmark}
+      />
+
+      <ToastBanner
+        message={toast?.message ?? null}
+        undoLabel={toast?.undoLabel}
+        onUndo={toast?.onUndo}
+        onDismiss={() => setToast(null)}
       />
     </div>
   );

@@ -12,8 +12,10 @@ use uuid::Uuid;
 
 use crate::db::{now_unix_secs, CachedMetacritic, Db, CURRENT_OVERVIEW_VERSION};
 use crate::error::AppError;
-use crate::models::{JobDoneEvent, JobStatusEvent, MetacriticItemEvent, MetacriticStatus};
-use crate::steam::{SteamClient, StoreMetacriticFetch};
+use crate::models::{
+    JobDoneEvent, JobStatusEvent, MetacriticItemEvent, MetacriticStatus, Platforms,
+};
+use crate::steam::{SteamClient, SteamReviewSummary, StoreMetacriticFetch};
 
 pub const MAX_JOB_APP_IDS: usize = 2000;
 pub const MAX_ACTIVE_JOBS: usize = 64;
@@ -56,6 +58,10 @@ struct FetchedItem {
     price_initial_formatted: Option<String>,
     price_final_cents: Option<i64>,
     discount_percent: Option<u8>,
+    platforms: Option<Platforms>,
+    steam_review_percent: Option<u8>,
+    steam_review_count: Option<u32>,
+    steam_review_label: Option<String>,
     status: MetacriticStatus,
     cached: bool,
 }
@@ -88,6 +94,10 @@ impl FetchedItem {
             price_initial_formatted: entry.price_initial_formatted.clone(),
             price_final_cents: entry.price_final_cents,
             discount_percent: entry.discount_percent,
+            platforms: entry.platforms,
+            steam_review_percent: entry.steam_review_percent,
+            steam_review_count: entry.steam_review_count,
+            steam_review_label: entry.steam_review_label.clone(),
             status,
             cached: true,
         }
@@ -106,6 +116,10 @@ impl FetchedItem {
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             status,
             cached: false,
         }
@@ -124,12 +138,25 @@ impl FetchedItem {
             price_initial_formatted: self.price_initial_formatted,
             price_final_cents: self.price_final_cents,
             discount_percent: self.discount_percent,
+            platforms: self.platforms,
+            steam_review_percent: self.steam_review_percent,
+            steam_review_count: self.steam_review_count,
+            steam_review_label: self.steam_review_label,
             status: self.status,
             cached: self.cached,
             completed,
             total,
         }
     }
+}
+
+struct WorkerContext {
+    force_refresh: bool,
+    reviews: Arc<HashMap<u32, SteamReviewSummary>>,
+    db: Db,
+    steam: SteamClient,
+    worker_tx: mpsc::Sender<WorkerMessage>,
+    sse_tx: mpsc::Sender<Result<Event, Infallible>>,
 }
 
 impl MetacriticJobManager {
@@ -301,15 +328,13 @@ impl MetacriticJobManager {
         true
     }
 
-    async fn fetch_single_app(
-        &self,
-        app_id: u32,
-        force_refresh: bool,
-        db: &Db,
-        steam: &SteamClient,
-        worker_tx: &mpsc::Sender<WorkerMessage>,
-        sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
-    ) -> Option<FetchedItem> {
+    async fn fetch_single_app(&self, app_id: u32, ctx: &WorkerContext) -> Option<FetchedItem> {
+        let review_opt = ctx.reviews.get(&app_id);
+        let force_refresh = ctx.force_refresh;
+        let db = &ctx.db;
+        let steam = &ctx.steam;
+        let worker_tx = &ctx.worker_tx;
+        let sse_tx = &ctx.sse_tx;
         if !force_refresh {
             if self.is_cached_not_found(app_id).await {
                 return Some(FetchedItem::empty_with_status(
@@ -388,6 +413,7 @@ impl MetacriticJobManager {
                     price_initial_formatted,
                     price_final_cents,
                     discount_percent,
+                    platforms,
                 }) => {
                     let fetch_status = if metacritic_score.is_some() {
                         "ok"
@@ -399,6 +425,10 @@ impl MetacriticJobManager {
                     } else {
                         MetacriticStatus::NoScore
                     };
+
+                    let steam_review_percent = review_opt.map(|r| r.percent_positive);
+                    let steam_review_count = review_opt.map(|r| r.review_count);
+                    let steam_review_label = review_opt.map(|r| r.review_score_label.clone());
 
                     let cache_entry = CachedMetacritic {
                         app_id,
@@ -412,6 +442,10 @@ impl MetacriticJobManager {
                         price_initial_formatted: price_initial_formatted.clone(),
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label: steam_review_label.clone(),
                         overview_version: CURRENT_OVERVIEW_VERSION,
                         fetch_status: fetch_status.to_string(),
                         fetched_at: now_unix_secs(),
@@ -432,6 +466,10 @@ impl MetacriticJobManager {
                         price_initial_formatted,
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
                         status,
                         cached: false,
                     });
@@ -439,10 +477,15 @@ impl MetacriticJobManager {
                 Ok(StoreMetacriticFetch::NotFound) => {
                     // Keep negative lookups in a bounded in-memory cache rather than growing SQLite disk unboundedly.
                     self.record_not_found(app_id).await;
-                    return Some(FetchedItem::empty_with_status(
-                        app_id,
-                        MetacriticStatus::NoScore,
-                    ));
+                    let steam_review_percent = review_opt.map(|r| r.percent_positive);
+                    let steam_review_count = review_opt.map(|r| r.review_count);
+                    let steam_review_label = review_opt.map(|r| r.review_score_label.clone());
+                    return Some(FetchedItem {
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
+                        ..FetchedItem::empty_with_status(app_id, MetacriticStatus::NoScore)
+                    });
                 }
                 Err(err) => {
                     warn!("Metacritic lookup failed for app_id={app_id}: {:?}", err);
@@ -514,6 +557,13 @@ impl MetacriticJobManager {
             }
 
             if !uncached_ids.is_empty() {
+                let uncached_slice: Vec<u32> = uncached_ids.iter().copied().collect();
+                let reviews_map = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    map = steam.fetch_steam_reviews_batch(&uncached_slice) => Arc::new(map),
+                };
+
                 let worker_count = MAX_CONCURRENT_REQUESTS.min(uncached_ids.len());
                 let queue = Arc::new(Mutex::new(uncached_ids));
                 let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerMessage>(32);
@@ -522,15 +572,18 @@ impl MetacriticJobManager {
                 for _ in 0..worker_count {
                     let q = Arc::clone(&queue);
                     let mgr = manager.clone();
-                    let db_clone = db.clone();
-                    let steam_clone = steam.clone();
-                    let wtx = worker_tx.clone();
-                    let stx = tx.clone();
-                    let force_refresh = job.force_refresh;
+                    let ctx = WorkerContext {
+                        force_refresh: job.force_refresh,
+                        reviews: Arc::clone(&reviews_map),
+                        db: db.clone(),
+                        steam: steam.clone(),
+                        worker_tx: worker_tx.clone(),
+                        sse_tx: tx.clone(),
+                    };
 
                     workers.spawn(async move {
                         loop {
-                            if stx.is_closed() {
+                            if ctx.sse_tx.is_closed() {
                                 break;
                             }
                             let next_id = { q.lock().await.pop_front() };
@@ -538,21 +591,11 @@ impl MetacriticJobManager {
                                 break;
                             };
 
-                            let Some(item) = mgr
-                                .fetch_single_app(
-                                    app_id,
-                                    force_refresh,
-                                    &db_clone,
-                                    &steam_clone,
-                                    &wtx,
-                                    &stx,
-                                )
-                                .await
-                            else {
+                            let Some(item) = mgr.fetch_single_app(app_id, &ctx).await else {
                                 break;
                             };
 
-                            if wtx.send(WorkerMessage::Item(item)).await.is_err() {
+                            if ctx.worker_tx.send(WorkerMessage::Item(item)).await.is_err() {
                                 break;
                             }
                         }
