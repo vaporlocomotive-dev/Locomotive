@@ -24,6 +24,7 @@ COPY --from=backend-builder /app/backend/target/release/steam-metacritic-backend
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
 USER app
+ENV BIND_ADDR=0.0.0.0
 ENV PORT=3001
 ENV DATABASE_PATH=/data/cache.db
 ENV FRONTEND_DIST_DIR=/app/frontend/dist

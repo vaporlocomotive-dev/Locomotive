@@ -21,9 +21,11 @@ const MAX_VANITY_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_PLAYER_SUMMARY_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_OWNED_GAMES_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_APPDETAILS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STORE_BROWSE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RAW_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_CLEAN_DESCRIPTION_CHARS: usize = 2_000;
 const MAX_GENRES_COUNT: usize = 20;
+const MAX_REVIEW_LABEL_CHARS: usize = 64;
 
 const METACRITIC_ALLOWED_HOSTS: &[&str] =
     &["metacritic.com", "www.metacritic.com", ".metacritic.com"];
@@ -695,13 +697,14 @@ pub fn parse_store_browse_reviews(body: &str) -> HashMap<u32, SteamReviewSummary
         let percent_positive = summary
             .get("percent_positive")
             .and_then(Value::as_u64)
-            .and_then(|p| u8::try_from(p).ok());
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|&p| p <= 100);
         let review_score_label = summary
             .get("review_score_label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| s.chars().take(MAX_REVIEW_LABEL_CHARS).collect::<String>());
 
         if review_count > 0 {
             if let (Some(percent_positive), Some(review_score_label)) =
@@ -1019,8 +1022,22 @@ impl SteamClient {
 
             match self.http.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Ok(body) = resp.text().await {
-                        combined.extend(parse_store_browse_reviews(&body));
+                    match read_response_bytes_limited(
+                        resp,
+                        MAX_STORE_BROWSE_RESPONSE_BYTES,
+                        "Steam StoreBrowseService",
+                    )
+                    .await
+                    {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(body) => combined.extend(parse_store_browse_reviews(&body)),
+                            Err(err) => {
+                                warn!("IStoreBrowseService returned non-UTF-8 response: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            warn!("IStoreBrowseService response rejected: {:?}", err.code());
+                        }
                     }
                 }
                 Ok(resp) => {
@@ -1030,7 +1047,10 @@ impl SteamClient {
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "IStoreBrowseService batch review lookup failed");
+                    warn!(
+                        error = %sanitize_reqwest_error(&err),
+                        "IStoreBrowseService batch review lookup failed"
+                    );
                 }
             }
         }
@@ -1360,6 +1380,25 @@ mod tests {
             })
         );
         assert!(!parsed.contains_key(&999));
+
+        // Reject out-of-range review percentages (> 100)
+        let invalid_pct = r#"{
+            "response": {
+                "store_items": [
+                    {
+                        "appid": 777,
+                        "reviews": {
+                            "summary_filtered": {
+                                "review_count": 100,
+                                "percent_positive": 150,
+                                "review_score_label": "Invalid"
+                            }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        assert!(parse_store_browse_reviews(invalid_pct).is_empty());
     }
 
     #[test]

@@ -33,6 +33,10 @@ function makeGame(overrides: Partial<BacklogGame>): BacklogGame {
     price_initial_formatted: null,
     price_final_cents: 1_100_000,
     discount_percent: 0,
+    platforms: { windows: true, mac: false, linux: true },
+    steam_review_percent: 98,
+    steam_review_count: 394119,
+    steam_review_label: '압도적으로 긍정적',
     metacritic_status: 'loaded',
     cached: true,
     ...overrides,
@@ -103,6 +107,7 @@ test('buildGamesCsv neutralizes formula injection and sanitizes store URL', () =
     name: '=HYPERLINK("https://evil.example","Click")',
     genres: ['+SUM(1,2)'],
     release_date: '@cmd',
+    steam_review_label: '\n=CMD()',
     store_url: 'javascript:alert(1)',
   });
 
@@ -110,18 +115,20 @@ test('buildGamesCsv neutralizes formula injection and sanitizes store URL', () =
   assert.equal(csv.includes('"\'=HYPERLINK(""https://evil.example"",""Click"")"'), true);
   assert.equal(csv.includes("'+SUM(1,2)"), true);
   assert.equal(csv.includes("'@cmd"), true);
+  assert.equal(csv.includes('"\'\n=CMD()"'), true);
   assert.equal(csv.includes('javascript:'), false);
 });
 
-test('buildGamesMarkdown escapes markdown breakout and strips unsafe store URLs', () => {
+test('buildGamesMarkdown escapes markdown breakout, HTML/autolinks, and strips unsafe store URLs', () => {
   const malicious = makeGame({
-    name: 'Evil](javascript:alert(1))[x',
+    name: 'Evil](javascript:alert(1))[x <img src=x>',
     store_url: 'javascript:alert(1)',
   });
 
-  const md = buildGamesMarkdown([malicious], 'User\n# Injected');
+  const md = buildGamesMarkdown([malicious], 'User\n# Injected <https://evil.example>');
   assert.equal(md.includes('javascript:alert(1)'), false);
-  assert.equal(md.includes('User # Injected'), true);
-  assert.equal(md.includes('**Evil\\]\\(javascript:alert\\(1\\)\\)\\[x**'), true);
+  assert.equal(md.includes('User # Injected \\<https://evil.example\\>'), true);
+  assert.equal(md.includes('**Evil\\]\\(javascript:alert\\(1\\)\\)\\[x \\<img src=x\\>**'), true);
+  assert.equal(/(?<!\\)<img/.test(md), false);
   assert.equal(md.includes('](javascript:'), false);
 });

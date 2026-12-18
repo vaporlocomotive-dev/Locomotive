@@ -510,9 +510,19 @@ pub fn parse_check_authentication_response(body: &str) -> bool {
             has_ns = true;
         } else if trimmed == "is_valid:true" {
             is_valid = true;
+        } else if trimmed == "is_valid:false" {
+            return false;
         }
     }
     has_ns && is_valid
+}
+
+/// Compute nonce persistence expiry covering positive clock skew within the allowed window.
+pub fn openid_nonce_expires_at(now: i64, nonce: &str) -> i64 {
+    let base = parse_openid_nonce_timestamp(nonce)
+        .map(|ts| now.max(ts))
+        .unwrap_or(now);
+    base.saturating_add(OPENID_NONCE_WINDOW_SECS + 1)
 }
 
 pub async fn verify_steam_openid_callback(
@@ -594,8 +604,9 @@ pub async fn verify_steam_openid_callback(
         ));
     }
 
+    let expires_at = openid_nonce_expires_at(now, &nonce);
     let consumed = db
-        .consume_openid_nonce(&nonce, now, now + OPENID_NONCE_WINDOW_SECS)
+        .consume_openid_nonce(&nonce, now, expires_at)
         .await
         .map_err(|_| {
             OpenIdError::new(
@@ -886,6 +897,19 @@ mod tests {
         assert!(!parse_check_authentication_response(
             "ns:http://specs.openid.net/auth/2.0\nis_valid:false\n"
         ));
+        assert!(!parse_check_authentication_response(
+            "ns:http://specs.openid.net/auth/2.0\nis_valid:true\nis_valid:false\n"
+        ));
+    }
+
+    #[test]
+    fn openid_nonce_expiry_covers_positive_clock_skew() {
+        let now = 1_750_000_000;
+        // 2025-06-15T17:50:40Z is 240s ahead of 17:46:40Z (within 300s skew window)
+        let skewed_nonce = "2025-06-15T17:50:40Zskew";
+        let nonce_ts = parse_openid_nonce_timestamp(skewed_nonce).unwrap();
+        let expires_at = openid_nonce_expires_at(now, skewed_nonce);
+        assert!(expires_at > nonce_ts + OPENID_NONCE_WINDOW_SECS);
     }
 
     #[test]

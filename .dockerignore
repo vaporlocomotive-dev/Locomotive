@@ -8,6 +8,8 @@ frontend/.vite/
 .env.*
 backend/.env
 backend/.env.*
+frontend/.env
+frontend/.env.*
 backend/data/
 *.db*
 *.log
