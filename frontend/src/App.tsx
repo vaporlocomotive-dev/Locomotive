@@ -48,6 +48,7 @@ import {
   loadAccountPrefs,
   loadRecentProfiles,
   loadViewMode,
+  MAX_IMPORT_JSON_BYTES,
   parseImportedAccountPrefs,
   removeRecentProfile,
   saveAccountPrefs,
@@ -789,7 +790,17 @@ export function App() {
   };
 
   const handleImportPrefsJson = async (file: File) => {
-    const raw = await file.text();
+    if (file.size > MAX_IMPORT_JSON_BYTES) {
+      setToast({ message: '보물함 JSON 백업 파일이 너무 큽니다. (최대 1 MiB)' });
+      return;
+    }
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch {
+      setToast({ message: '보물함 JSON 백업 파일을 읽을 수 없습니다.' });
+      return;
+    }
     const imported = parseImportedAccountPrefs(raw);
     if (!imported) {
       setToast({ message: '유효한 보물함 JSON 백업 파일이 아닙니다.' });
