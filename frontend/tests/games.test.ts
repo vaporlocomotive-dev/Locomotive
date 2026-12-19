@@ -54,6 +54,7 @@ const DEFAULT_FILTERS: GameFilterOptions = {
   selectedGenre: '',
   onlyBookmarked: false,
   showHidden: false,
+  onlyHiddenGems: false,
   sortBy: 'metacritic_desc',
   maxPlaytimeMins: 60,
 };
@@ -184,6 +185,30 @@ test('filterAndSortGames respects bucket, price, platform, scoreTier, bookmarks,
     discounted.map((g) => g.app_id),
     [1],
   );
+});
+
+test('filterAndSortGames with onlyHiddenGems keeps only scoreless games with steam review >= 85', () => {
+  const games = [
+    makeGame({ app_id: 1, name: 'Gem', metacritic_score: null, steam_review_percent: 92 }),
+    makeGame({ app_id: 2, name: 'Near Miss', metacritic_score: null, steam_review_percent: 84 }),
+    makeGame({ app_id: 3, name: 'Scored', metacritic_score: 90, steam_review_percent: 99 }),
+    makeGame({ app_id: 4, name: 'No Reviews', metacritic_score: null, steam_review_percent: null }),
+    makeGame({ app_id: 5, name: 'Edge', metacritic_score: null, steam_review_percent: 85 }),
+  ];
+
+  const gems = filterAndSortGames(
+    games,
+    { ...DEFAULT_FILTERS, onlyHiddenGems: true },
+    new Set(),
+    new Set(),
+  );
+  assert.deepEqual(
+    gems.map((g) => g.app_id).sort((a, b) => a - b),
+    [1, 5],
+  );
+
+  const all = filterAndSortGames(games, { ...DEFAULT_FILTERS, onlyHiddenGems: false }, new Set(), new Set());
+  assert.equal(all.length, 5);
 });
 
 test('computeLibraryInsights aggregates score tiers, genres, must-play value, and hidden gems', () => {

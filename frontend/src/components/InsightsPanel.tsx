@@ -16,6 +16,10 @@ interface InsightsPanelProps {
   selectedGenre: string;
   onSelectScoreTier: (tier: ScoreTierFilter) => void;
   onSelectGenre: (genre: string) => void;
+  onlyMustPlay: boolean;
+  onlyHiddenGems: boolean;
+  onFilterMustPlayUnplayed: () => void;
+  onToggleOnlyHiddenGems: () => void;
 }
 
 export function InsightsPanel({
@@ -27,6 +31,10 @@ export function InsightsPanel({
   selectedGenre,
   onSelectScoreTier,
   onSelectGenre,
+  onlyMustPlay,
+  onlyHiddenGems,
+  onFilterMustPlayUnplayed,
+  onToggleOnlyHiddenGems,
 }: InsightsPanelProps) {
   const [copied, setCopied] = useState(false);
 
@@ -213,7 +221,15 @@ export function InsightsPanel({
           <h4 className="text-xs font-semibold text-slate-300">핵심 보물 하이라이트</h4>
 
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-3 py-2.5">
+            <button
+              type="button"
+              onClick={onFilterMustPlayUnplayed}
+              className={`flex w-full cursor-pointer items-center justify-between rounded-xl border bg-emerald-500/10 px-3 py-2.5 text-left transition hover:border-emerald-400/60 ${
+                onlyMustPlay
+                  ? 'border-emerald-400 ring-2 ring-emerald-400/40'
+                  : 'border-emerald-500/20'
+              }`}
+            >
               <div className="flex items-center gap-2 text-xs text-emerald-100">
                 <Gem className="h-4 w-4 text-emerald-400" />
                 <span>80점+ 미플레이 명작</span>
@@ -224,7 +240,7 @@ export function InsightsPanel({
                   / 총 {insights.mustPlayCount}개
                 </span>
               </span>
-            </div>
+            </button>
 
             <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5">
               <span className="text-xs text-slate-300">80점+ 명작 상점가 합계</span>
@@ -233,7 +249,16 @@ export function InsightsPanel({
               </span>
             </div>
 
-            <div className="flex items-center justify-between rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2.5">
+            <button
+              type="button"
+              aria-pressed={onlyHiddenGems}
+              onClick={onToggleOnlyHiddenGems}
+              className={`flex w-full cursor-pointer items-center justify-between rounded-xl border bg-amber-500/10 px-3 py-2.5 text-left transition hover:border-amber-400/60 ${
+                onlyHiddenGems
+                  ? 'border-amber-400 ring-2 ring-amber-400/40'
+                  : 'border-amber-500/20'
+              }`}
+            >
               <div className="flex items-center gap-2 text-xs text-amber-100">
                 <Sparkles className="h-4 w-4 text-amber-400" />
                 <span>메타크리틱 미등록 Steam 85%+</span>
@@ -241,7 +266,7 @@ export function InsightsPanel({
               <span className="text-sm font-extrabold text-amber-300">
                 {insights.steamHiddenGemsCount}개
               </span>
-            </div>
+            </button>
           </div>
         </div>
       </div>

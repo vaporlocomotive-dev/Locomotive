@@ -143,3 +143,55 @@ export function saveViewMode(mode: ViewMode): void {
     // Ignore quota errors
   }
 }
+
+export function exportAccountPrefsJson(steamId: string, prefs: AccountPrefs): string {
+  return JSON.stringify(
+    {
+      version: 1,
+      steam_id: steamId,
+      exported_at: new Date().toISOString(),
+      bookmarks: [...prefs.bookmarks],
+      hidden: [...prefs.hidden],
+    },
+    null,
+    2,
+  );
+}
+
+function sanitizeIdList(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set<number>();
+  const result: number[] = [];
+  for (const entry of value) {
+    if (typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0) {
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        result.push(entry);
+      }
+    }
+  }
+  return result;
+}
+
+export function parseImportedAccountPrefs(rawJson: string): AccountPrefs | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const candidate = parsed as { bookmarks?: unknown; hidden?: unknown };
+  const hasBookmarks = candidate.bookmarks !== undefined;
+  const hasHidden = candidate.hidden !== undefined;
+  if (!hasBookmarks && !hasHidden) return null;
+
+  const bookmarks = hasBookmarks ? sanitizeIdList(candidate.bookmarks) : [];
+  const hidden = hasHidden ? sanitizeIdList(candidate.hidden) : [];
+  if (hasBookmarks && bookmarks === null) return null;
+  if (hasHidden && hidden === null) return null;
+
+  return { bookmarks: bookmarks ?? [], hidden: hidden ?? [] };
+}

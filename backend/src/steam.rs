@@ -936,9 +936,9 @@ impl SteamClient {
             .append_pair("cc", "kr")
             .append_pair("l", "korean");
 
-        let resp = self.http.get(url).send().await.map_err(|e| {
+        let resp = self.http.get(url.clone()).send().await.map_err(|e| {
             AppError::SteamUpstream(format!(
-                "Steam Store API request failed: {}",
+                "Steam Store API 요청 실패: {}",
                 sanitize_reqwest_error(&e)
             ))
         })?;
@@ -952,6 +952,19 @@ impl SteamClient {
                 .unwrap_or(10);
             return Ok(StoreMetacriticFetch::RateLimited { retry_after_secs });
         }
+
+        // Transient 5xx from the Store: wait a second, then retry once.
+        let resp = if resp.status().is_server_error() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.http.get(url).send().await.map_err(|e| {
+                AppError::SteamUpstream(format!(
+                    "Steam Store API 재시도 실패: {}",
+                    sanitize_reqwest_error(&e)
+                ))
+            })?
+        } else {
+            resp
+        };
 
         if !resp.status().is_success() {
             return Err(AppError::SteamUpstream(format!(

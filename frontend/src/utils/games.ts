@@ -24,6 +24,7 @@ export interface GameFilterOptions {
   selectedGenre: string;
   onlyBookmarked: boolean;
   showHidden: boolean;
+  onlyHiddenGems: boolean;
   sortBy: SortOption;
   maxPlaytimeMins?: number;
 }
@@ -168,6 +169,11 @@ export function filterAndSortGames(
     .filter((game) => {
       if (!options.showHidden && hiddenIds.has(game.app_id)) {
         return false;
+      }
+      if (options.onlyHiddenGems) {
+        if (game.metacritic_score !== null || (game.steam_review_percent ?? 0) < 85) {
+          return false;
+        }
       }
       if (options.onlyBookmarked && !bookmarkedIds.has(game.app_id)) {
         return false;

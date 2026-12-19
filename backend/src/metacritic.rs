@@ -220,6 +220,12 @@ impl MetacriticJobManager {
         Ok((job_id, total))
     }
 
+    #[cfg(test)]
+    pub async fn get_job(&self, job_id: &str) -> Option<PendingJob> {
+        let jobs = self.jobs.read().await;
+        jobs.get(job_id).cloned()
+    }
+
     /// Claim a non-expired job once for SSE streaming, enforcing optional owner match and SSE concurrency limits.
     pub async fn claim_job_for_stream(
         &self,
@@ -784,5 +790,23 @@ mod tests {
             mgr.is_cached_not_found(MAX_NOT_FOUND_CACHE_ENTRIES as u32 + 25)
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn create_job_dedups_app_ids_preserving_order() {
+        let manager = MetacriticJobManager::new();
+
+        let (job_id, total) = manager
+            .create_job(vec![7, 3, 7, 9, 3, 11], false, None)
+            .await
+            .unwrap();
+        assert_eq!(total, 4);
+        let job = manager.get_job(&job_id).await.expect("job stored");
+        assert_eq!(job.app_ids, vec![7, 3, 9, 11]);
+        assert!(!job.force_refresh);
+
+        // Empty app_ids are rejected outright.
+        let empty = manager.create_job(Vec::new(), true, None).await;
+        assert_eq!(empty.unwrap_err().code(), "BAD_REQUEST");
     }
 }

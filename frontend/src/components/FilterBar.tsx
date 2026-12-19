@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   BarChart3,
   Bookmark,
@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Upload,
   X,
 } from 'lucide-react';
 import type { BacklogCriteria, BucketFilter, SortOption, ViewMode } from '../types';
@@ -37,6 +38,10 @@ interface FilterBarProps {
   onToggleOnlyWithScore: () => void;
   onlyMustPlay: boolean;
   onToggleOnlyMustPlay: () => void;
+  onlyHiddenGems: boolean;
+  onToggleOnlyHiddenGems: () => void;
+  onExportPrefsJson: () => void;
+  onImportPrefsJson: (file: File) => void;
   priceFilter: PriceFilter;
   onPriceFilterChange: (price: PriceFilter) => void;
   platformFilter: PlatformFilter;
@@ -90,6 +95,10 @@ export function FilterBar({
   onToggleOnlyWithScore,
   onlyMustPlay,
   onToggleOnlyMustPlay,
+  onlyHiddenGems,
+  onToggleOnlyHiddenGems,
+  onExportPrefsJson,
+  onImportPrefsJson,
   priceFilter,
   onPriceFilterChange,
   platformFilter,
@@ -118,6 +127,7 @@ export function FilterBar({
 }: FilterBarProps) {
   const [copied, setCopied] = useState(false);
   const [criteriaOpen, setCriteriaOpen] = useState(false);
+  const prefsFileInputRef = useRef<HTMLInputElement | null>(null);
   const [draftPlaytime, setDraftPlaytime] = useState(String(criteria.max_playtime_mins));
   const [draftDormantDays, setDraftDormantDays] = useState(String(criteria.dormant_days));
 
@@ -223,6 +233,12 @@ export function FilterBar({
   }
   if (onlyMustPlay) {
     activeFilterChips.push({ label: '80점+ 명작', onClear: onToggleOnlyMustPlay });
+  }
+  if (onlyHiddenGems) {
+    activeFilterChips.push({
+      label: '숨은 보물 (Steam 85%+)',
+      onClear: onToggleOnlyHiddenGems,
+    });
   }
   if (onlyBookmarked) {
     activeFilterChips.push({ label: '보물함만', onClear: onToggleOnlyBookmarked });
@@ -434,6 +450,37 @@ export function FilterBar({
               적용
             </button>
           </div>
+
+          <div className="flex w-full flex-wrap items-center gap-1.5 border-t border-violet-500/20 pt-2.5">
+            <span className="mr-1 font-semibold text-violet-200">보물함 도구:</span>
+            <button
+              type="button"
+              onClick={onExportPrefsJson}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-medium text-slate-300 transition hover:border-violet-400/50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              보물함 백업 (JSON)
+            </button>
+            <button
+              type="button"
+              onClick={() => prefsFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 font-medium text-slate-300 transition hover:border-violet-400/50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              보물함 복원 (JSON)
+            </button>
+            <input
+              ref={prefsFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onImportPrefsJson(file);
+                e.target.value = '';
+              }}
+            />
+          </div>
         </div>
       )}
 
@@ -539,6 +586,19 @@ export function FilterBar({
           }`}
         >
           80점+ 명작
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={onlyHiddenGems}
+          onClick={onToggleOnlyHiddenGems}
+          className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+            onlyHiddenGems
+              ? 'border-amber-400/60 bg-amber-400/15 text-amber-200'
+              : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          숨은 보물 (Steam 85%+)
         </button>
 
         <button

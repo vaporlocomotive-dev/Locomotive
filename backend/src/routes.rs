@@ -25,7 +25,7 @@ use crate::auth::{
     generate_openid_state, is_valid_steam_id64, verify_steam_openid_callback, OpenIdErrorCode,
 };
 use crate::config::AppConfig;
-use crate::db::{now_unix_secs, Db};
+use crate::db::{now_unix_secs, CacheDetailedStats, CachePurgeResult, Db};
 use crate::error::AppError;
 use crate::metacritic::MetacriticJobManager;
 use crate::models::{
@@ -86,6 +86,8 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/steam/resolve", post(resolve_steam))
+        .route("/api/cache/stats", get(get_cache_stats))
+        .route("/api/cache/purge-expired", post(purge_expired_cache))
         .route("/api/backlog", get(get_backlog))
         .route("/api/metacritic/jobs", post(create_metacritic_job))
         .route(
@@ -316,6 +318,18 @@ fn attach_clear_openid_state_cookie(response: &mut Response, is_https: bool) {
     if let Ok(val) = HeaderValue::from_str(&clear_state) {
         response.headers_mut().append(SET_COOKIE, val);
     }
+}
+
+async fn get_cache_stats(
+    State(state): State<AppState>,
+) -> Result<Json<CacheDetailedStats>, AppError> {
+    Ok(Json(state.db.detailed_cache_stats().await?))
+}
+
+async fn purge_expired_cache(
+    State(state): State<AppState>,
+) -> Result<Json<CachePurgeResult>, AppError> {
+    Ok(Json(state.db.purge_expired(now_unix_secs()).await?))
 }
 
 async fn steam_callback(
@@ -713,8 +727,8 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
-    use crate::db::{CachedMetacritic, CURRENT_OVERVIEW_VERSION};
-    use crate::models::Platforms;
+    use crate::db::{CachedMetacritic, CURRENT_OVERVIEW_VERSION, OK_TTL_SECS, PLAYER_TTL_SECS};
+    use crate::models::{Platforms, PlayerProfile};
 
     const INTEGRATION_TEST_SECRET: &str = "b3e7f19a4c6d2085e1f4a9c3b7d2e6089a4c1f7e5b3d8a2c";
 
@@ -1385,5 +1399,166 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    #[tokio::test]
+    async fn cache_stats_and_purge_expired_routes() {
+        let state = test_app_state(None).await;
+        let now = now_unix_secs();
+        let stale = CachedMetacritic {
+            app_id: 620,
+            metacritic_score: Some(95),
+            metacritic_url: Some("https://www.metacritic.com/game/pc/portal-2".to_string()),
+            genres: vec!["액션".to_string()],
+            release_date: Some("2011년 4월 18일".to_string()),
+            short_description: Some("포탈 2 개요".to_string()),
+            is_free: Some(false),
+            price_formatted: Some("₩ 11,000".to_string()),
+            price_initial_formatted: None,
+            price_final_cents: Some(1_100_000),
+            discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: false,
+                linux: true,
+            }),
+            steam_review_percent: Some(98),
+            steam_review_count: Some(394119),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "ok".to_string(),
+            fetched_at: now - OK_TTL_SECS - 1,
+        };
+        let fresh = CachedMetacritic {
+            app_id: 621,
+            metacritic_score: Some(90),
+            metacritic_url: Some("https://www.metacritic.com/game/pc/portal".to_string()),
+            genres: vec!["액션".to_string()],
+            release_date: Some("2007년 10월 10일".to_string()),
+            short_description: Some("포탈 개요".to_string()),
+            is_free: Some(false),
+            price_formatted: Some("₩ 9,900".to_string()),
+            price_initial_formatted: None,
+            price_final_cents: Some(990_000),
+            discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: false,
+                linux: true,
+            }),
+            steam_review_percent: Some(97),
+            steam_review_count: Some(123456),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "ok".to_string(),
+            fetched_at: now,
+        };
+        let expired_player = PlayerProfile {
+            steam_id: "76561198012345678".to_string(),
+            persona_name: "만료된 공녀".to_string(),
+            avatar_url: "https://example.com/avatar.png".to_string(),
+            profile_url: "https://steamcommunity.com/id/expired".to_string(),
+            is_demo: false,
+        };
+        let fresh_player = PlayerProfile {
+            steam_id: "76561198098765432".to_string(),
+            persona_name: "신선한 공녀".to_string(),
+            avatar_url: "https://example.com/avatar2.png".to_string(),
+            profile_url: "https://steamcommunity.com/id/fresh".to_string(),
+            is_demo: false,
+        };
+        state.db.upsert_metacritic(&stale).await.unwrap();
+        state.db.upsert_metacritic(&fresh).await.unwrap();
+        state
+            .db
+            .upsert_player(&expired_player, now - PLAYER_TTL_SECS - 1)
+            .await
+            .unwrap();
+        state.db.upsert_player(&fresh_player, now).await.unwrap();
+
+        let app = build_app(state);
+
+        let stats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cache/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats = response_json(stats_resp).await;
+        assert_eq!(stats["total_cached"], 2);
+        assert_eq!(stats["with_score"], 2);
+        assert_eq!(stats["player_cached"], 2);
+
+        let purge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/purge-expired")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(purge_resp.status(), StatusCode::OK);
+        let purged = response_json(purge_resp).await;
+        assert_eq!(purged["deleted_metacritic"], 1);
+        assert_eq!(purged["deleted_players"], 1);
+
+        let after_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cache/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_resp.status(), StatusCode::OK);
+        let after = response_json(after_resp).await;
+        assert_eq!(after["total_cached"], 1);
+        assert_eq!(after["with_score"], 1);
+        assert_eq!(after["player_cached"], 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_steam_input_errors() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/steam/resolve")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"input": ""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        let empty_body = response_json(empty_resp).await;
+        assert_eq!(empty_body["error"]["code"], "BAD_REQUEST");
+
+        let vanity_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/steam/resolve")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"input": "gabelogannewell"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vanity_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let vanity_body = response_json(vanity_resp).await;
+        assert_eq!(vanity_body["error"]["code"], "STEAM_API_KEY_MISSING");
     }
 }

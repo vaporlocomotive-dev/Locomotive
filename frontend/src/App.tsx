@@ -10,15 +10,18 @@ import {
   subscribeMetacriticJob,
   type FetchBacklogParams,
 } from './api';
+import { BacklogSkeleton } from './components/BacklogSkeleton';
 import { ConnectPanel } from './components/ConnectPanel';
 import { EmptyOrErrorState } from './components/EmptyOrErrorState';
 import { FilterBar } from './components/FilterBar';
+import { Footer } from './components/Footer';
 import { GameCard } from './components/GameCard';
 import { GameDetailModal } from './components/GameDetailModal';
 import { GameTable } from './components/GameTable';
 import { Header } from './components/Header';
 import { InsightsPanel } from './components/InsightsPanel';
 import { ProgressBanner } from './components/ProgressBanner';
+import { ScrollToTopButton } from './components/ScrollToTopButton';
 import { StatsBar } from './components/StatsBar';
 import { ToastBanner } from './components/ToastBanner';
 import { TreasurePickerModal } from './components/TreasurePickerModal';
@@ -41,9 +44,11 @@ import {
   type ScoreTierFilter,
 } from './utils/games';
 import {
+  exportAccountPrefsJson,
   loadAccountPrefs,
   loadRecentProfiles,
   loadViewMode,
+  parseImportedAccountPrefs,
   removeRecentProfile,
   saveAccountPrefs,
   saveRecentProfile,
@@ -102,6 +107,7 @@ export function App() {
   const [sortBy, setSortBy] = useState<SortOption>('metacritic_desc');
   const [onlyWithScore, setOnlyWithScore] = useState(false);
   const [onlyMustPlay, setOnlyMustPlay] = useState(false);
+  const [onlyHiddenGems, setOnlyHiddenGems] = useState(false);
   const [priceFilter, setPriceFilter] = useState<PriceFilter>('all');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
   const [scoreTierFilter, setScoreTierFilter] = useState<ScoreTierFilter>('all');
@@ -153,6 +159,7 @@ export function App() {
     sortBy,
     onlyWithScore,
     onlyMustPlay,
+    onlyHiddenGems,
     priceFilter,
     platformFilter,
     scoreTierFilter,
@@ -176,6 +183,7 @@ export function App() {
     params.delete('sort');
     params.delete('q');
     params.delete('platform');
+    params.delete('hidden_gems');
 
     if (backlog) {
       if (backlog.player.is_demo) {
@@ -195,6 +203,7 @@ export function App() {
       if (sortBy !== 'metacritic_desc') params.set('sort', sortBy);
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (platformFilter !== 'all') params.set('platform', platformFilter);
+      if (onlyHiddenGems) params.set('hidden_gems', '1');
     }
 
     const nextSearch = params.toString();
@@ -206,6 +215,7 @@ export function App() {
     bucketFilter,
     initializing,
     lastQuery,
+    onlyHiddenGems,
     platformFilter,
     searchQuery,
     selectedGenre,
@@ -461,6 +471,7 @@ export function App() {
       const initialSort = url.searchParams.get('sort');
       const initialQuery = url.searchParams.get('q');
       const initialPlatform = url.searchParams.get('platform');
+      if (url.searchParams.get('hidden_gems') === '1') setOnlyHiddenGems(true);
 
       if (authError || connected) {
         url.searchParams.delete('auth_error');
@@ -660,6 +671,7 @@ export function App() {
         searchQuery,
         onlyWithScore,
         onlyMustPlay,
+        onlyHiddenGems,
         priceFilter,
         platformFilter,
         scoreTierFilter,
@@ -679,6 +691,7 @@ export function App() {
     hiddenIds,
     onlyBookmarked,
     onlyMustPlay,
+    onlyHiddenGems,
     onlyWithScore,
     platformFilter,
     priceFilter,
@@ -746,6 +759,50 @@ export function App() {
     }
   };
 
+  const handleFilterMustPlayUnplayed = () => {
+    setBucketFilter('unplayed');
+    setOnlyMustPlay(true);
+    setOnlyHiddenGems(false);
+  };
+
+  const handleExportPrefsJson = () => {
+    if (!backlog) {
+      setToast({ message: '아직 열려 있는 보물함이 없어 백업할 수 없습니다.' });
+      return;
+    }
+    const json = exportAccountPrefsJson(backlog.player.steam_id, {
+      bookmarks: [...bookmarkedIds],
+      hidden: [...hiddenIds],
+    });
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `treasure-prefs-${backlog.player.steam_id}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setToast({
+      message: `보물함 ${bookmarkedIds.size}개, 숨김 ${hiddenIds.size}개를 JSON으로 백업했습니다.`,
+    });
+  };
+
+  const handleImportPrefsJson = async (file: File) => {
+    const raw = await file.text();
+    const imported = parseImportedAccountPrefs(raw);
+    if (!imported) {
+      setToast({ message: '유효한 보물함 JSON 백업 파일이 아닙니다.' });
+      return;
+    }
+    setBookmarkedIds(new Set(imported.bookmarks));
+    setHiddenIds(new Set(imported.hidden));
+    if (backlog) saveAccountPrefs(backlog.player.steam_id, imported);
+    setToast({
+      message: `보물함 복원 완료: 보물함 ${imported.bookmarks.length}개, 숨김 ${imported.hidden.length}개.`,
+    });
+  };
+
   const handleSwitchAccount = () => {
     backlogGenRef.current += 1;
     stopActiveStream();
@@ -779,6 +836,7 @@ export function App() {
     setScoreTierFilter('all');
     setOnlyWithScore(false);
     setOnlyMustPlay(false);
+    setOnlyHiddenGems(false);
     setOnlyBookmarked(false);
     setShowHidden(false);
   };
@@ -805,15 +863,15 @@ export function App() {
       />
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {initializing || loadingBacklog ? (
+        {initializing ? (
           <div className="flex flex-col items-center justify-center gap-3 py-24 text-center">
             <Loader2 className="h-9 w-9 animate-spin text-sky-400" />
             <p className="text-sm font-semibold text-slate-200">
-              {initializing
-                ? '세션 및 서버 설정을 확인하고 있습니다...'
-                : 'Steam 보유 게임 목록을 불러오고 있습니다...'}
+              세션 및 서버 설정을 확인하고 있습니다...
             </p>
           </div>
+        ) : loadingBacklog ? (
+          <BacklogSkeleton />
         ) : errorState ? (
           <div className="py-8">
             <EmptyOrErrorState
@@ -875,6 +933,10 @@ export function App() {
               onToggleOnlyWithScore={() => setOnlyWithScore((v) => !v)}
               onlyMustPlay={onlyMustPlay}
               onToggleOnlyMustPlay={() => setOnlyMustPlay((v) => !v)}
+              onlyHiddenGems={onlyHiddenGems}
+              onToggleOnlyHiddenGems={() => setOnlyHiddenGems((v) => !v)}
+              onExportPrefsJson={handleExportPrefsJson}
+              onImportPrefsJson={handleImportPrefsJson}
               priceFilter={priceFilter}
               onPriceFilterChange={setPriceFilter}
               platformFilter={platformFilter}
@@ -917,6 +979,10 @@ export function App() {
                 selectedGenre={selectedGenre}
                 onSelectScoreTier={setScoreTierFilter}
                 onSelectGenre={setSelectedGenre}
+                onlyMustPlay={onlyMustPlay}
+                onlyHiddenGems={onlyHiddenGems}
+                onFilterMustPlayUnplayed={handleFilterMustPlayUnplayed}
+                onToggleOnlyHiddenGems={() => setOnlyHiddenGems((v) => !v)}
               />
             )}
 
@@ -984,6 +1050,8 @@ export function App() {
         )}
       </main>
 
+      <Footer />
+
       <GameDetailModal
         game={detailGame}
         isBookmarked={detailGame ? bookmarkedIds.has(detailGame.app_id) : false}
@@ -1011,6 +1079,8 @@ export function App() {
         onOpenDetail={(g) => setDetailAppId(g.app_id)}
         onToggleBookmark={toggleBookmark}
       />
+
+      <ScrollToTopButton />
 
       <ToastBanner
         message={toast?.message ?? null}
