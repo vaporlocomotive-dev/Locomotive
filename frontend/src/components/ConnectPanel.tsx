@@ -113,7 +113,7 @@ export function ConnectPanel({
 
           <div className="mt-6">
             <a
-              href="/api/auth/steam/login"
+              href="api/auth/steam/login"
               className="flex w-full items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-[#4c6b22] to-[#5c7e10] px-5 py-3 text-sm font-bold text-white shadow-lg shadow-lime-950/50 transition hover:brightness-110"
             >
               <span>Steam으로 로그인</span>

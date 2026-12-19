@@ -119,8 +119,13 @@ pub fn build_app(state: AppState) -> Router {
         "http://localhost:3001".to_string(),
         "http://127.0.0.1:3001".to_string(),
     ];
-    if !allowed_origins.contains(&config.public_url) {
-        allowed_origins.push(config.public_url.clone());
+    let public_origin = Url::parse(&config.public_url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+        .filter(|origin| origin != "null")
+        .unwrap_or_else(|| config.public_url.clone());
+    if !allowed_origins.contains(&public_origin) {
+        allowed_origins.push(public_origin);
     }
     let origin_headers: Vec<HeaderValue> = allowed_origins
         .iter()
@@ -1251,5 +1256,66 @@ mod tests {
         assert_eq!(expired_resp.status(), StatusCode::NOT_FOUND);
         let expired_body = response_json(expired_resp).await;
         assert_eq!(expired_body["error"]["code"], "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn subpath_public_url_uses_origin_for_cors_and_keeps_subpath_for_openid() {
+        let config = Arc::new(AppConfig {
+            port: 3001,
+            public_url: "https://vaporlocomotive.dev/treasure-hunter".to_string(),
+            steam_api_key: None,
+            session_secret: "integration-test-session-secret".to_string(),
+            database_path: ":memory:".to_string(),
+            frontend_dist_dir: PathBuf::from("./nonexistent-dist-dir"),
+        });
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let app = build_app(AppState {
+            config: Arc::clone(&config),
+            db,
+            steam: SteamClient::new(None),
+            jobs: MetacriticJobManager::new(),
+        });
+
+        let cors_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "https://vaporlocomotive.dev")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cors_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cors_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://vaporlocomotive.dev")
+        );
+
+        let login_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/steam/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location = login_resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(location.contains(
+            "openid.return_to=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter%2Fapi%2Fauth%2Fsteam%2Fcallback"
+        ));
+        assert!(
+            location.contains("openid.realm=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter")
+        );
     }
 }
