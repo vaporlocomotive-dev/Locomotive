@@ -113,25 +113,41 @@ jobs:
               throw "Env file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_ENV_FILE"
             }
 
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = "wsl.exe"
-            $psi.Arguments = "-d $($env:DEPLOY_WSL_DISTRO) -- docker login ghcr.io -u $($env:GHCR_USER) --password-stdin"
-            $psi.RedirectStandardInput = $true
-            $psi.UseShellExecute = $false
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            $proc.StandardInput.Write($env:GHCR_TOKEN.Trim() + "`n")
-            $proc.StandardInput.Close()
-            $proc.WaitForExit()
-            if ($proc.ExitCode -ne 0) {
-              throw "docker login in WSL failed (exit $($proc.ExitCode))"
+            $skipLogin = $false
+            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker manifest inspect $env:IMAGE_REF *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Image is publicly readable; skipping GHCR login."
+              $skipLogin = $true
+            }
+
+            if (-not $skipLogin) {
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = "wsl.exe"
+              $psi.Arguments = "-d $($env:DEPLOY_WSL_DISTRO) -- docker login ghcr.io -u $($env:GHCR_USER) --password-stdin"
+              $psi.RedirectStandardInput = $true
+              $psi.UseShellExecute = $false
+              $proc = [System.Diagnostics.Process]::Start($psi)
+              $bytes = [System.Text.Encoding]::UTF8.GetBytes($env:GHCR_TOKEN.Trim() + "`n")
+              $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+              $proc.StandardInput.BaseStream.Flush()
+              $proc.StandardInput.Close()
+              $proc.WaitForExit()
+              if ($proc.ExitCode -ne 0) {
+                throw "docker login in WSL failed (exit $($proc.ExitCode))"
+              }
             }
           } else {
             if (-not (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE)) {
               throw "Env file not found: $env:DEPLOY_ENV_FILE"
             }
-            $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
-            if ($LASTEXITCODE -ne 0) {
-              throw "docker login failed (exit $LASTEXITCODE)"
+            docker manifest inspect $env:IMAGE_REF *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Image is publicly readable; skipping GHCR login."
+            } else {
+              $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
+              if ($LASTEXITCODE -ne 0) {
+                throw "docker login failed (exit $LASTEXITCODE)"
+              }
             }
           }
 
