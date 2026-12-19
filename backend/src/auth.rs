@@ -99,6 +99,12 @@ pub fn build_clear_cookie_header(is_https: bool) -> String {
 pub fn build_steam_openid_login_url(public_url: &str) -> Result<String, AppError> {
     let base = public_url.trim_end_matches('/');
     let return_to = format!("{base}/api/auth/steam/callback");
+    // Steam OpenID 2.0 expects realm to be the site origin with a trailing slash.
+    let realm = Url::parse(base)
+        .ok()
+        .map(|u| format!("{}/", u.origin().ascii_serialization()))
+        .filter(|r| !r.starts_with("null"))
+        .unwrap_or_else(|| format!("{base}/"));
 
     let mut url = Url::parse(STEAM_OPENID_ENDPOINT)
         .map_err(|e| AppError::Internal(format!("OpenID URL 생성 실패: {e}")))?;
@@ -106,7 +112,7 @@ pub fn build_steam_openid_login_url(public_url: &str) -> Result<String, AppError
         .append_pair("openid.ns", OPENID_NS)
         .append_pair("openid.mode", "checkid_setup")
         .append_pair("openid.return_to", &return_to)
-        .append_pair("openid.realm", base)
+        .append_pair("openid.realm", &realm)
         .append_pair("openid.identity", OPENID_IDENTIFIER_SELECT)
         .append_pair("openid.claimed_id", OPENID_IDENTIFIER_SELECT);
 

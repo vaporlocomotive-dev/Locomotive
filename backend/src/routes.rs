@@ -1314,8 +1314,6 @@ mod tests {
         assert!(location.contains(
             "openid.return_to=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter%2Fapi%2Fauth%2Fsteam%2Fcallback"
         ));
-        assert!(
-            location.contains("openid.realm=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter")
-        );
+        assert!(location.contains("openid.realm=https%3A%2F%2Fvaporlocomotive.dev%2F&"));
     }
 }
