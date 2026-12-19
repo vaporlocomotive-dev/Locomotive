@@ -39,6 +39,11 @@ cargo run
 
 기본 포트 `3001`에서 실행됩니다 (`http://127.0.0.1:3001`).
 
+> **개발/운영 `.env` 분리:** Steam OpenID 콜백 URL은 `PUBLIC_URL`을 기준으로 생성(`{PUBLIC_URL}/api/auth/steam/callback`)되므로 개발과 운영 `.env`를 분리해 두어야 합니다.
+> - **개발용**: `.env.example` (또는 `backend/.env.example`) → `PUBLIC_URL=http://localhost:5173`
+> - **운영용**: `.env.production.example` → `PUBLIC_URL=https://내도메인/경로` (`https://` 사용 시 `Secure` 쿠키 자동 활성화)
+> - 백엔드는 `ENV_FILE=/경로/.env`(단일 파일 지정) 또는 `APP_ENV=development|production`(`.env.{APP_ENV}` 우선 로드) 환경 변수를 지원하며, 프로세스/Compose 환경 변수가 항상 최우선입니다.
+
 ### 2. 프론트엔드 실행
 
 새 터미널에서:
@@ -95,7 +100,7 @@ Cloudflare Zero Trust 대시보드에서 터널을 생성하고 **Public Hostnam
 
 ### 3. 서버 환경 변수 파일 (`C:\locomotive\.env`)
 
-홈서버의 `C:\locomotive\.env`(또는 `DEPLOY_ENV_FILE`로 지정한 경로)에 아래 변수를 설정합니다.
+개발용 `.env`와 반드시 분리해 [`.env.production.example`](.env.production.example)을 기준으로 홈서버의 `C:\locomotive\.env`(또는 `DEPLOY_ENV_FILE`로 지정한 경로)에 아래 변수를 설정합니다.
 
 ```env
 PUBLIC_URL=https://steam.example.com
@@ -106,10 +111,10 @@ TUNNEL_TOKEN=your_cloudflare_tunnel_token
 
 ### 4. Windows Self-Hosted Runner 및 GitHub Actions CD 설정
 
-1. **Self-hosted runner 등록**: 홈서버에 라벨 `[self-hosted, windows, X64]`로 runner를 등록하고, Docker Desktop의 소켓/파이프에 접근할 수 있도록 **Docker Desktop과 동일한 Windows 사용자 세션**에서 실행합니다.
+1. **Self-hosted runner 등록**: 홈서버에 라벨 `[self-hosted, windows, X64]`로 runner를 등록하고, Docker Desktop/WSL 소켓에 접근할 수 있도록 **Docker와 동일한 Windows 사용자 세션**에서 실행합니다.
 2. **GitHub 저장소 변수(Variables) 및 Environment**:
    - `DEPLOY_ENABLED=true`로 설정해야 `main` 브랜치 CI 성공 후 `deploy` 잡이 자동 실행됩니다.
-   - 필요 시 `DEPLOY_ENV_FILE` 변수로 `.env` 경로를 재정의할 수 있습니다(기본값 `C:\locomotive\.env`).
+   - 기본 `docker-compose.prod.yml` 외에 WSL2·다중 서비스 Compose 스택을 쓰는 경우 `DEPLOY_WSL_DISTRO`, `DEPLOY_PROJECT`, `DEPLOY_COMPOSE_FILE`, `DEPLOY_ENV_FILE`, `DEPLOY_SERVICE`, `DEPLOY_IMAGE_VAR`, `DEPLOY_PROXY_CONTAINER`, `DEPLOY_INTERNAL_HEALTH_URL`, `DEPLOY_HEALTH_URL` 변수로 재정의할 수 있습니다.
    - GitHub **Environments**에 `production` 환경을 만들고 배포 브랜치를 `main`으로 제한하는 것을 권장합니다.
 3. **GHCR 패키지 가시성**: `ghcr.io/hvboq/locomotive`가 Public이면 별도 설정 없이 pull 가능하며, Private으로 유지하는 경우 패키지 설정에서 이 저장소의 Actions 접근(`packages: read`)이 허용되어 있는지 확인하세요.
 4. **공개 저장소 보안 주의**: 공개(Public) 저장소에 연결된 self-hosted runner는 보안에 민감합니다. `cd.yml`은 `main` 브랜치 푸시·수동 실행만 허용하도록 제한되어 있으며, `production` 환경 보호 규칙(브랜치 제한/승인)과 호스트 격리를 함께 유지하세요.
