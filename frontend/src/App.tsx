@@ -59,6 +59,7 @@ import {
 import { resolveAuthErrorMessage } from './utils/url';
 
 const PAGE_SIZE = 48;
+export const MAX_METACRITIC_JOB_APP_IDS = 2000;
 
 const DEFAULT_CRITERIA: BacklogCriteria = {
   max_playtime_mins: 60,
@@ -306,15 +307,16 @@ export function App() {
       stopActiveStream();
       if (appIds.length === 0) return;
 
+      const batchAppIds = appIds.slice(0, MAX_METACRITIC_JOB_APP_IDS);
       const myGen = streamGenRef.current;
       setIsStreaming(true);
       setStreamCompleted(0);
-      setStreamTotal(appIds.length);
+      setStreamTotal(batchAppIds.length);
       setStreamStatusMessage(null);
       setIsRateLimited(false);
 
       if (forceRefresh) {
-        const targetSet = new Set(appIds);
+        const targetSet = new Set(batchAppIds);
         setBacklog((prev) => {
           if (!prev) return prev;
           return {
@@ -329,7 +331,7 @@ export function App() {
       }
 
       try {
-        const job = await createMetacriticJob(appIds, forceRefresh);
+        const job = await createMetacriticJob(batchAppIds, forceRefresh);
         if (streamGenRef.current !== myGen) {
           return;
         }

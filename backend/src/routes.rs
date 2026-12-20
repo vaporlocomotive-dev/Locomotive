@@ -75,7 +75,7 @@ pub struct BacklogQuery {
 
 const MAX_API_BODY_BYTES: usize = 64 * 1024;
 const MAX_INPUT_LEN: usize = 256;
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://shared.fastly.steamstatic.com https://avatars.steamstatic.com https://avatars.akamai.steamstatic.com https://avatars.fastly.steamstatic.com https://cdn.cloudflare.steamstatic.com https://steamcdn-a.akamaihd.net data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.steamstatic.com https://steamcdn-a.akamaihd.net data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 pub fn api_router(state: AppState) -> Router {
     Router::new()
@@ -263,12 +263,7 @@ pub fn build_app(state: AppState) -> Router {
             Arc::clone(&allowed_origins),
             csrf_protection_middleware,
         ))
-        .layer(middleware::from_fn_with_state(
-            is_https,
-            security_headers_middleware,
-        ))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+        .layer(cors);
 
     let dist_index = config.frontend_dist_dir.join("index.html");
     if dist_index.exists() {
@@ -281,7 +276,11 @@ pub fn build_app(state: AppState) -> Router {
         app = app.fallback_service(static_service);
     }
 
-    app
+    app.layer(middleware::from_fn_with_state(
+        is_https,
+        security_headers_middleware,
+    ))
+    .layer(TraceLayer::new_for_http())
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
@@ -416,7 +415,7 @@ async fn steam_callback(
                 return response;
             };
 
-            let cookie = build_set_cookie_header(&token, is_https);
+            let cookie = build_set_cookie_header(&token, is_https, &state.config.cookie_path());
             let target = redirect_with_query(&base_redirect, "connected", "1");
             let mut response = Redirect::temporary(&target).into_response();
             attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
@@ -497,7 +496,7 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response 
 }
 
 async fn auth_logout(State(state): State<AppState>) -> Response {
-    let clear = build_clear_cookie_header(state.config.is_https());
+    let clear = build_clear_cookie_header(state.config.is_https(), &state.config.cookie_path());
     let mut response = Json(LogoutResponse { ok: true }).into_response();
     if let Ok(val) = HeaderValue::from_str(&clear) {
         response.headers_mut().append(SET_COOKIE, val);
@@ -775,6 +774,7 @@ mod tests {
         public_url: &str,
     ) -> AppState {
         let config = Arc::new(AppConfig {
+            app_env: None,
             bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 3001,
             public_url: public_url.to_string(),
@@ -1766,9 +1766,23 @@ mod tests {
 
     #[tokio::test]
     async fn subpath_public_url_uses_origin_for_cors_and_keeps_subpath_for_openid() {
-        let state =
-            test_app_state_with_public_url(None, "https://vaporlocomotive.dev/treasure-hunter")
-                .await;
+        let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3001,
+            public_url: "https://vaporlocomotive.dev/treasure-hunter".to_string(),
+            steam_api_key: None,
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
+            database_path: ":memory:".to_string(),
+            frontend_dist_dir: PathBuf::from("./nonexistent-dist-dir"),
+        });
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let state = AppState {
+            steam: SteamClient::new(None),
+            jobs: MetacriticJobManager::new(),
+            config,
+            db,
+        };
         let app = build_app(state);
 
         let cors_resp = app
@@ -1790,6 +1804,45 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https://vaporlocomotive.dev")
         );
+
+        let localhost_cors_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(localhost_cors_resp.status(), StatusCode::OK);
+        assert_eq!(
+            localhost_cors_resp
+                .headers()
+                .get("access-control-allow-origin"),
+            None
+        );
+
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        let logout_cookie = logout_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(logout_cookie.contains("Path=/treasure-hunter;"));
+        assert!(logout_cookie.contains("; Secure"));
 
         let login_resp = app
             .oneshot(
@@ -1817,5 +1870,115 @@ mod tests {
             .unwrap_or("");
         assert!(set_cookie.contains("Path=/treasure-hunter/api/auth/steam/callback"));
         assert!(set_cookie.contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn local_dev_cors_allows_localhost_origins() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        for origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_fallback_serves_index_with_security_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "locomotive-static-headers-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dist dir");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><body>Locomotive SPA</body></html>",
+        )
+        .expect("write dummy index.html");
+
+        let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3001,
+            public_url: "https://vaporlocomotive.dev".to_string(),
+            steam_api_key: None,
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
+            database_path: ":memory:".to_string(),
+            frontend_dist_dir: dir.clone(),
+        });
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let app = build_app(AppState {
+            config,
+            db,
+            steam: SteamClient::new(None),
+            jobs: MetacriticJobManager::new(),
+        });
+
+        let resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = response_text(resp).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Locomotive SPA"));
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("https://*.steamstatic.com"));
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        assert_eq!(
+            headers
+                .get("permissions-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        assert_eq!(
+            headers
+                .get("strict-transport-security")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000; includeSubDomains")
+        );
+        assert!(headers.get(CACHE_CONTROL).is_none());
     }
 }

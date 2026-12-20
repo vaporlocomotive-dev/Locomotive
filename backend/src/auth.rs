@@ -171,24 +171,42 @@ pub fn extract_openid_state_cookie(headers: &HeaderMap) -> Option<String> {
         .find(|v| is_valid_openid_state(v))
 }
 
-pub fn build_set_cookie_header(token: &str, is_https: bool) -> String {
+fn normalize_cookie_path(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.bytes().any(|b| b == b';' || b.is_ascii_control())
+    {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+pub fn cookie_path_from_public_url(public_url: &str) -> String {
+    let Ok(parsed) = Url::parse(public_url.trim()) else {
+        return "/".to_string();
+    };
+    normalize_cookie_path(parsed.path()).to_string()
+}
+
+pub fn build_set_cookie_header(token: &str, is_https: bool, cookie_path: &str) -> String {
+    let path = normalize_cookie_path(cookie_path);
     let secure = if is_https { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}"
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path={path}; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}"
     )
 }
 
-pub fn build_clear_cookie_header(is_https: bool) -> String {
+pub fn build_clear_cookie_header(is_https: bool, cookie_path: &str) -> String {
+    let path = normalize_cookie_path(cookie_path);
     let secure = if is_https { "; Secure" } else { "" };
-    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure}")
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path={path}; SameSite=Lax; Max-Age=0{secure}")
 }
 
 pub fn openid_state_cookie_path(public_url: &str) -> String {
-    let base_path = Url::parse(public_url)
-        .ok()
-        .map(|u| u.path().trim_end_matches('/').to_string())
-        .unwrap_or_default();
-    if base_path.is_empty() || base_path == "/" {
+    let base_path = cookie_path_from_public_url(public_url);
+    if base_path == "/" {
         "/api/auth/steam/callback".to_string()
     } else {
         format!("{base_path}/api/auth/steam/callback")
@@ -213,16 +231,27 @@ pub fn build_steam_openid_login_url(public_url: &str, state: &str) -> Result<Str
     if !is_valid_openid_state(state) {
         return Err(AppError::Internal("Invalid OpenID state token".to_string()));
     }
-    let base = public_url.trim_end_matches('/');
+    let trimmed = public_url.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AppError::Internal(format!("PUBLIC_URL 파싱 실패: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::Internal(
+            "PUBLIC_URL은 http 또는 https 스킴이어야 합니다.".to_string(),
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(AppError::Internal(
+            "PUBLIC_URL의 origin을 확인할 수 없습니다.".to_string(),
+        ));
+    }
+
+    let base = trimmed.trim_end_matches('/');
     let mut return_to_url = Url::parse(&format!("{base}/api/auth/steam/callback"))
         .map_err(|e| AppError::Internal(format!("OpenID return_to URL 생성 실패: {e}")))?;
     return_to_url.query_pairs_mut().append_pair("state", state);
     // Steam OpenID 2.0 expects realm to be the site origin with a trailing slash.
-    let realm = Url::parse(base)
-        .ok()
-        .map(|u| format!("{}/", u.origin().ascii_serialization()))
-        .filter(|r| !r.starts_with("null"))
-        .unwrap_or_else(|| format!("{base}/"));
+    let realm = format!("{origin}/");
 
     let mut url = Url::parse(STEAM_OPENID_ENDPOINT)
         .map_err(|e| AppError::Internal(format!("OpenID URL 생성 실패: {e}")))?;
@@ -299,15 +328,15 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 }
 
 /// Parse an OpenID 2.0 `response_nonce` (`YYYY-MM-DDTHH:MM:SSZ<unique>`) into Unix seconds.
-pub fn parse_openid_nonce_timestamp(nonce: &str) -> Option<i64> {
-    if nonce.len() < 21 || nonce.len() > 255 {
+pub fn parse_openid_nonce_timestamp(response_marker: &str) -> Option<i64> {
+    if response_marker.len() < 21 || response_marker.len() > 255 {
         return None;
     }
-    if !nonce.is_ascii() || nonce.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+    if !response_marker.is_ascii() || response_marker.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return None;
     }
 
-    let ts = &nonce[..20];
+    let ts = &response_marker[..20];
     let bytes = ts.as_bytes();
     if bytes[4] != b'-'
         || bytes[7] != b'-'
@@ -499,24 +528,26 @@ pub fn validate_openid_callback_params(
         }
     }
 
-    let nonce = params
-        .get("openid.response_nonce")
-        .map(String::as_str)
-        .unwrap_or("");
-    let nonce_ts = parse_openid_nonce_timestamp(nonce).ok_or_else(|| {
+    let Some(raw_marker) = params.get("openid.response_nonce").map(String::as_str) else {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Missing openid.response_nonce",
+        ));
+    };
+    let marker_ts = parse_openid_nonce_timestamp(raw_marker).ok_or_else(|| {
         OpenIdError::new(
             OpenIdErrorCode::InvalidResponse,
             "Invalid openid.response_nonce format",
         )
     })?;
-    if (now - nonce_ts).abs() > OPENID_NONCE_WINDOW_SECS {
+    if (now - marker_ts).abs() > OPENID_NONCE_WINDOW_SECS {
         return Err(OpenIdError::new(
             OpenIdErrorCode::ReplayDetected,
             "openid.response_nonce timestamp outside allowed window",
         ));
     }
 
-    Ok((steam_id, nonce.to_string()))
+    Ok((steam_id, raw_marker.to_string()))
 }
 
 pub fn parse_check_authentication_response(body: &str) -> bool {
@@ -535,9 +566,9 @@ pub fn parse_check_authentication_response(body: &str) -> bool {
     has_ns && is_valid
 }
 
-/// Compute nonce persistence expiry covering positive clock skew within the allowed window.
-pub fn openid_nonce_expires_at(now: i64, nonce: &str) -> i64 {
-    let base = parse_openid_nonce_timestamp(nonce)
+/// Compute replay-marker persistence expiry covering positive clock skew within the allowed window.
+pub fn openid_nonce_expires_at(now: i64, response_marker: &str) -> i64 {
+    let base = parse_openid_nonce_timestamp(response_marker)
         .map(|ts| now.max(ts))
         .unwrap_or(now);
     base.saturating_add(OPENID_NONCE_WINDOW_SECS + 1)
@@ -551,15 +582,18 @@ pub async fn verify_steam_openid_callback(
     params: &HashMap<String, String>,
     now: i64,
 ) -> Result<String, OpenIdError> {
-    let (steam_id, nonce) =
+    let (steam_id, response_marker) =
         validate_openid_callback_params(public_url, expected_state, params, now)?;
 
-    let already_used = db.has_openid_nonce(&nonce, now).await.map_err(|_| {
-        OpenIdError::new(
-            OpenIdErrorCode::UpstreamError,
-            "Failed to check OpenID nonce store",
-        )
-    })?;
+    let already_used = db
+        .has_openid_nonce(&response_marker, now)
+        .await
+        .map_err(|_| {
+            OpenIdError::new(
+                OpenIdErrorCode::UpstreamError,
+                "Failed to check OpenID nonce store",
+            )
+        })?;
     if already_used {
         return Err(OpenIdError::new(
             OpenIdErrorCode::ReplayDetected,
@@ -622,9 +656,9 @@ pub async fn verify_steam_openid_callback(
         ));
     }
 
-    let expires_at = openid_nonce_expires_at(now, &nonce);
+    let expires_at = openid_nonce_expires_at(now, &response_marker);
     let consumed = db
-        .consume_openid_nonce(&nonce, now, expires_at)
+        .consume_openid_nonce(&response_marker, now, expires_at)
         .await
         .map_err(|_| {
             OpenIdError::new(
@@ -772,13 +806,13 @@ mod tests {
 
     #[test]
     fn validate_openid_callback_params_security_checks() {
-        let now = 1_749_988_820; // 20s after sample nonce
+        let now = 1_749_988_820; // 20s after sample response marker
         let valid = sample_openid_params();
-        let (steam_id, nonce) =
+        let (steam_id, response_marker) =
             validate_openid_callback_params("http://localhost:5173", TEST_STATE, &valid, now)
                 .expect("valid openid");
         assert_eq!(steam_id, "76561198012345678");
-        assert_eq!(nonce, "2025-06-15T12:00:00Zabc123unique");
+        assert_eq!(response_marker, "2025-06-15T12:00:00Zabc123unique");
 
         // Login CSRF: mismatched state cookie
         assert_eq!(
@@ -892,7 +926,22 @@ mod tests {
         )
         .is_err());
 
-        // Reject expired nonce timestamp (>300s)
+        // Reject missing openid.response_nonce
+        let mut missing_marker = valid.clone();
+        missing_marker.remove("openid.response_nonce");
+        assert_eq!(
+            validate_openid_callback_params(
+                "http://localhost:5173",
+                TEST_STATE,
+                &missing_marker,
+                now
+            )
+            .unwrap_err()
+            .code,
+            OpenIdErrorCode::InvalidResponse
+        );
+
+        // Reject expired response marker timestamp (>300s)
         assert_eq!(
             validate_openid_callback_params(
                 "http://localhost:5173",
@@ -924,10 +973,10 @@ mod tests {
     fn openid_nonce_expiry_covers_positive_clock_skew() {
         let now = 1_750_000_000;
         // 2025-06-15T17:50:40Z is 240s ahead of 17:46:40Z (within 300s skew window)
-        let skewed_nonce = "2025-06-15T17:50:40Zskew";
-        let nonce_ts = parse_openid_nonce_timestamp(skewed_nonce).unwrap();
-        let expires_at = openid_nonce_expires_at(now, skewed_nonce);
-        assert!(expires_at > nonce_ts + OPENID_NONCE_WINDOW_SECS);
+        let skewed_marker = "2025-06-15T17:50:40Zskew";
+        let marker_ts = parse_openid_nonce_timestamp(skewed_marker).unwrap();
+        let expires_at = openid_nonce_expires_at(now, skewed_marker);
+        assert!(expires_at > marker_ts + OPENID_NONCE_WINDOW_SECS);
     }
 
     #[test]
@@ -962,5 +1011,68 @@ mod tests {
             openid_state_cookie_path("https://example.com/treasure-hunter/"),
             "/treasure-hunter/api/auth/steam/callback"
         );
+    }
+
+    #[test]
+    fn session_cookie_headers_scope_path_to_public_url() {
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev"),
+            "/"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/"),
+            "/"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/treasure-hunter"),
+            "/treasure-hunter"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/treasure-hunter/"),
+            "/treasure-hunter"
+        );
+
+        let root_set = build_set_cookie_header("tok", false, "/");
+        assert!(root_set.contains("Path=/;"));
+        assert!(!root_set.contains("; Secure"));
+
+        let subpath_set = build_set_cookie_header("tok", true, "/treasure-hunter/");
+        assert!(subpath_set.contains("Path=/treasure-hunter;"));
+        assert!(subpath_set.ends_with("; Secure"));
+
+        let subpath_clear = build_clear_cookie_header(true, "/treasure-hunter");
+        assert!(subpath_clear.contains("Path=/treasure-hunter;"));
+        assert!(subpath_clear.contains("Max-Age=0"));
+        assert!(subpath_clear.ends_with("; Secure"));
+
+        let root_clear = build_clear_cookie_header(false, "/");
+        assert!(root_clear.contains("Path=/;"));
+        assert!(!root_clear.contains("; Secure"));
+    }
+
+    #[test]
+    fn openid_login_url_uses_origin_trailing_slash_realm_and_rejects_opaque_urls() {
+        let subpath_url =
+            build_steam_openid_login_url("https://vaporlocomotive.dev/treasure-hunter", TEST_STATE)
+                .expect("subpath login url");
+        let parsed = Url::parse(&subpath_url).unwrap();
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("openid.realm").map(String::as_str),
+            Some("https://vaporlocomotive.dev/")
+        );
+        assert_eq!(
+            params.get("openid.return_to").map(String::as_str),
+            Some(
+                format!(
+                    "https://vaporlocomotive.dev/treasure-hunter/api/auth/steam/callback?state={TEST_STATE}"
+                )
+                .as_str()
+            )
+        );
+
+        assert!(build_steam_openid_login_url("not-a-url", TEST_STATE).is_err());
+        assert!(build_steam_openid_login_url("data:text/plain,hello", TEST_STATE).is_err());
+        assert!(build_steam_openid_login_url("file:///etc/passwd", TEST_STATE).is_err());
     }
 }
