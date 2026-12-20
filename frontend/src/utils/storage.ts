@@ -163,7 +163,11 @@ function sanitizeIdList(value: unknown): number[] | null {
   return result;
 }
 
+// Backup files are a few KiB at most; reject oversized input before parsing (DoS guard).
+export const MAX_IMPORT_JSON_BYTES = 1024 * 1024;
+
 export function parseImportedAccountPrefs(rawJson: string): AccountPrefs | null {
+  if (rawJson.length > MAX_IMPORT_JSON_BYTES) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);

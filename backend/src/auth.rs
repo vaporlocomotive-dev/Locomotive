@@ -84,27 +84,59 @@ pub fn extract_session_steam_id(headers: &HeaderMap, secret: &str, now: i64) -> 
     None
 }
 
-pub fn build_set_cookie_header(token: &str, is_https: bool) -> String {
+fn normalize_cookie_path(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.bytes().any(|b| b == b';' || b.is_ascii_control())
+    {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+pub fn cookie_path_from_public_url(public_url: &str) -> String {
+    let Ok(parsed) = Url::parse(public_url.trim()) else {
+        return "/".to_string();
+    };
+    normalize_cookie_path(parsed.path()).to_string()
+}
+
+pub fn build_set_cookie_header(token: &str, is_https: bool, cookie_path: &str) -> String {
+    let path = normalize_cookie_path(cookie_path);
     let secure = if is_https { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}"
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path={path}; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure}"
     )
 }
 
-pub fn build_clear_cookie_header(is_https: bool) -> String {
+pub fn build_clear_cookie_header(is_https: bool, cookie_path: &str) -> String {
+    let path = normalize_cookie_path(cookie_path);
     let secure = if is_https { "; Secure" } else { "" };
-    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure}")
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path={path}; SameSite=Lax; Max-Age=0{secure}")
 }
 
 pub fn build_steam_openid_login_url(public_url: &str) -> Result<String, AppError> {
-    let base = public_url.trim_end_matches('/');
+    let trimmed = public_url.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| AppError::Internal(format!("PUBLIC_URL 파싱 실패: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::Internal(
+            "PUBLIC_URL은 http 또는 https 스킴이어야 합니다.".to_string(),
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(AppError::Internal(
+            "PUBLIC_URL의 origin을 확인할 수 없습니다.".to_string(),
+        ));
+    }
+
+    let base = trimmed.trim_end_matches('/');
     let return_to = format!("{base}/api/auth/steam/callback");
     // Steam OpenID 2.0 expects realm to be the site origin with a trailing slash.
-    let realm = Url::parse(base)
-        .ok()
-        .map(|u| format!("{}/", u.origin().ascii_serialization()))
-        .filter(|r| !r.starts_with("null"))
-        .unwrap_or_else(|| format!("{base}/"));
+    let realm = format!("{origin}/");
 
     let mut url = Url::parse(STEAM_OPENID_ENDPOINT)
         .map_err(|e| AppError::Internal(format!("OpenID URL 생성 실패: {e}")))?;
@@ -403,5 +435,63 @@ mod tests {
             extract_session_steam_id(&headers, secret, now + 1).as_deref(),
             Some("76561198012345678")
         );
+    }
+
+    #[test]
+    fn session_cookie_headers_scope_path_to_public_url() {
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev"),
+            "/"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/"),
+            "/"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/treasure-hunter"),
+            "/treasure-hunter"
+        );
+        assert_eq!(
+            cookie_path_from_public_url("https://vaporlocomotive.dev/treasure-hunter/"),
+            "/treasure-hunter"
+        );
+
+        let root_set = build_set_cookie_header("tok", false, "/");
+        assert!(root_set.contains("Path=/;"));
+        assert!(!root_set.contains("; Secure"));
+
+        let subpath_set = build_set_cookie_header("tok", true, "/treasure-hunter/");
+        assert!(subpath_set.contains("Path=/treasure-hunter;"));
+        assert!(subpath_set.ends_with("; Secure"));
+
+        let subpath_clear = build_clear_cookie_header(true, "/treasure-hunter");
+        assert!(subpath_clear.contains("Path=/treasure-hunter;"));
+        assert!(subpath_clear.contains("Max-Age=0"));
+        assert!(subpath_clear.ends_with("; Secure"));
+
+        let root_clear = build_clear_cookie_header(false, "/");
+        assert!(root_clear.contains("Path=/;"));
+        assert!(!root_clear.contains("; Secure"));
+    }
+
+    #[test]
+    fn openid_login_url_uses_origin_trailing_slash_realm_and_rejects_opaque_urls() {
+        let subpath_url =
+            build_steam_openid_login_url("https://vaporlocomotive.dev/treasure-hunter")
+                .expect("subpath login url");
+        let parsed = Url::parse(&subpath_url).unwrap();
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("openid.realm").map(String::as_str),
+            Some("https://vaporlocomotive.dev/")
+        );
+        assert_eq!(
+            params.get("openid.return_to").map(String::as_str),
+            Some("https://vaporlocomotive.dev/treasure-hunter/api/auth/steam/callback")
+        );
+
+        assert!(build_steam_openid_login_url("not-a-url").is_err());
+        assert!(build_steam_openid_login_url("data:text/plain,hello").is_err());
+        assert!(build_steam_openid_login_url("file:///etc/passwd").is_err());
     }
 }

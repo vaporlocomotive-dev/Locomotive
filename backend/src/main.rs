@@ -21,7 +21,14 @@ use crate::steam::SteamClient;
 
 #[tokio::main]
 async fn main() {
-    let config = Arc::new(AppConfig::from_env());
+    let (config, startup_warnings) = match AppConfig::from_env() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("Configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+    let config = Arc::new(config);
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -29,6 +36,10 @@ async fn main() {
                 .unwrap_or_else(|_| EnvFilter::new("info,steam_metacritic_backend=debug")),
         )
         .init();
+
+    for warning in startup_warnings {
+        warn!("{warning}");
+    }
 
     let db = Db::connect(&config.database_path)
         .await

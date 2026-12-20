@@ -113,12 +113,16 @@ async fn security_headers_middleware(request: Request<axum::body::Body>, next: N
 
 pub fn build_app(state: AppState) -> Router {
     let config = Arc::clone(&state.config);
-    let mut allowed_origins = vec![
-        "http://localhost:5173".to_string(),
-        "http://127.0.0.1:5173".to_string(),
-        "http://localhost:3001".to_string(),
-        "http://127.0.0.1:3001".to_string(),
-    ];
+    let mut allowed_origins = if config.is_local_dev() {
+        vec![
+            "http://localhost:5173".to_string(),
+            "http://127.0.0.1:5173".to_string(),
+            "http://localhost:3001".to_string(),
+            "http://127.0.0.1:3001".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
     let public_origin = Url::parse(&config.public_url)
         .ok()
         .map(|url| url.origin().ascii_serialization())
@@ -238,7 +242,11 @@ async fn steam_callback(
                 return Redirect::temporary(&target).into_response();
             };
 
-            let cookie = build_set_cookie_header(&token, state.config.is_https());
+            let cookie = build_set_cookie_header(
+                &token,
+                state.config.is_https(),
+                &state.config.cookie_path(),
+            );
             let target = redirect_with_query(&base_redirect, "connected", "1");
             let mut response = Redirect::temporary(&target).into_response();
             if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -310,7 +318,7 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response 
 }
 
 async fn auth_logout(State(state): State<AppState>) -> Response {
-    let clear = build_clear_cookie_header(state.config.is_https());
+    let clear = build_clear_cookie_header(state.config.is_https(), &state.config.cookie_path());
     let mut response = Json(LogoutResponse { ok: true }).into_response();
     if let Ok(val) = HeaderValue::from_str(&clear) {
         response.headers_mut().append(SET_COOKIE, val);
@@ -545,6 +553,7 @@ mod tests {
 
     async fn test_app_state(steam_api_key: Option<&str>) -> AppState {
         let config = Arc::new(AppConfig {
+            app_env: None,
             port: 3001,
             public_url: "http://localhost:5173".to_string(),
             steam_api_key: steam_api_key.map(str::to_string),
@@ -1261,6 +1270,7 @@ mod tests {
     #[tokio::test]
     async fn subpath_public_url_uses_origin_for_cors_and_keeps_subpath_for_openid() {
         let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
             port: 3001,
             public_url: "https://vaporlocomotive.dev/treasure-hunter".to_string(),
             steam_api_key: None,
@@ -1296,6 +1306,45 @@ mod tests {
             Some("https://vaporlocomotive.dev")
         );
 
+        let localhost_cors_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(localhost_cors_resp.status(), StatusCode::OK);
+        assert_eq!(
+            localhost_cors_resp
+                .headers()
+                .get("access-control-allow-origin"),
+            None
+        );
+
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        let set_cookie = logout_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("Path=/treasure-hunter;"));
+        assert!(set_cookie.contains("; Secure"));
+
         let login_resp = app
             .oneshot(
                 Request::builder()
@@ -1315,5 +1364,37 @@ mod tests {
             "openid.return_to=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter%2Fapi%2Fauth%2Fsteam%2Fcallback"
         ));
         assert!(location.contains("openid.realm=https%3A%2F%2Fvaporlocomotive.dev%2F&"));
+    }
+
+    #[tokio::test]
+    async fn local_dev_cors_allows_localhost_origins() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        for origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
     }
 }
