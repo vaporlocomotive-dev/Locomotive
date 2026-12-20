@@ -1224,4 +1224,25 @@ mod tests {
             "First line Second bold & 'hex' ’quote’… x < y"
         );
     }
+
+    #[test]
+    fn steam_client_builds_tls_http_client_and_form_request() {
+        let client = SteamClient::new(None);
+        assert!(!client.has_api_key());
+
+        let form = [("openid.mode", "check_authentication")];
+        let req = client
+            .http()
+            .post("https://steamcommunity.com/openid/login")
+            .form(&form)
+            .build()
+            .expect("build form-encoded HTTPS request");
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(
+            req.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+    }
 }
