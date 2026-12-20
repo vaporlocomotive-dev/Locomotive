@@ -195,6 +195,35 @@ jobs:
             }
           }
 
+          function Invoke-ProxyReload {
+            param([switch]$AllowFailure)
+            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-v") 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
+              if ($LASTEXITCODE -ne 0) {
+                if ($AllowFailure) {
+                  Write-Warning "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
+                } else {
+                  throw "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
+                }
+              }
+              return
+            }
+
+            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "caddy", "version") 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Proxy container $($env:DEPLOY_PROXY_CONTAINER) runs Caddy; skipping nginx reload."
+              return
+            }
+
+            $msg = "Unsupported or unreachable proxy container $($env:DEPLOY_PROXY_CONTAINER): neither nginx nor caddy responded (exit $LASTEXITCODE)"
+            if ($AllowFailure) {
+              Write-Warning $msg
+            } else {
+              throw $msg
+            }
+          }
+
           $baseComposeArgs = @()
           if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROJECT)) {
             $baseComposeArgs += @("-p", $env:DEPLOY_PROJECT)
@@ -219,10 +248,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "docker compose up $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
             }
-            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
-            if ($LASTEXITCODE -ne 0) {
-              throw "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
-            }
+            Invoke-ProxyReload
           } else {
             Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull"))
             if ($LASTEXITCODE -ne 0) {
@@ -234,11 +260,31 @@ jobs:
             }
           }
 
+          $internalHealthTool = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
+            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "curl", "--version") 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              $internalHealthTool = "curl"
+            } else {
+              Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", "command -v wget") 2>$null | Out-Null
+              if ($LASTEXITCODE -eq 0) {
+                $internalHealthTool = "wget"
+              } else {
+                Write-Warning "Neither curl nor wget found in $($env:DEPLOY_PROXY_CONTAINER); skipping internal health check and relying on $env:DEPLOY_HEALTH_URL"
+              }
+            }
+          }
+
           $healthy = $false
           for ($i = 1; $i -le 15; $i++) {
             try {
-              if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
+              if ($internalHealthTool -eq "curl") {
                 Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "curl", "-fsS", "--max-time", "5", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Internal health check failed (exit $LASTEXITCODE)"
+                }
+              } elseif ($internalHealthTool -eq "wget") {
+                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "wget", "-q", "-T", "5", "-O", "/dev/null", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
                 if ($LASTEXITCODE -ne 0) {
                   throw "Internal health check failed (exit $LASTEXITCODE)"
                 }
@@ -262,7 +308,7 @@ jobs:
               Invoke-ComposeWithImage -ImageValue $prevImage -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-build", "--no-deps", $env:DEPLOY_SERVICE))
               if ($LASTEXITCODE -eq 0) {
                 if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
-                  Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
+                  Invoke-ProxyReload -AllowFailure
                 }
                 Write-Warning "Rollback command succeeded for $prevImage"
               } else {

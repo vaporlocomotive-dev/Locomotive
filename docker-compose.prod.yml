@@ -2,7 +2,7 @@ name: locomotive
 
 services:
   app:
-    image: ${APP_IMAGE:-ghcr.io/hvboq/locomotive:latest}
+    image: ${APP_IMAGE:-ghcr.io/vaporlocomotive-dev/locomotive:latest}
     ports:
       - "127.0.0.1:3001:3001"
     environment:

@@ -1,6 +1,6 @@
 # 내 라이브러리에서 보물찾기 (Steam Backlog × Metacritic)
 
-[![CI](https://github.com/hvboq/Locomotive/actions/workflows/ci.yml/badge.svg)](https://github.com/hvboq/Locomotive/actions/workflows/ci.yml) [![CD](https://github.com/hvboq/Locomotive/actions/workflows/cd.yml/badge.svg)](https://github.com/hvboq/Locomotive/actions/workflows/cd.yml)
+[![CI](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/ci.yml/badge.svg)](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/ci.yml) [![CD](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/cd.yml/badge.svg)](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/cd.yml)
 
 Steam 계정을 연결해 **한 번도 플레이하지 않은 게임(0분)**, **1시간 이하(또는 사용자 지정 시간) 플레이한 게임**, 그리고 **1년 이상(또는 사용자 지정 기간) 플레이하지 않은 게임**을 모아보고, 각 게임의 **메타크리틱(Metacritic) 점수·Steam 유저 평가·한국어 장르·지원 OS·KRW 가격·게임 개요**를 조회해 우선순위를 정리할 수 있는 웹 애플리케이션입니다.
 
@@ -88,7 +88,7 @@ PUBLIC_URL=http://localhost:3001 cargo run --release
 
 ### 1. `docker-compose.prod.yml` 구성 요약
 
-- **앱 이미지**: `ghcr.io/hvboq/locomotive` (`APP_IMAGE`로 다이제스트 고정 배포)
+- **앱 이미지**: `ghcr.io/vaporlocomotive-dev/locomotive` (`APP_IMAGE`로 다이제스트 고정 배포)
 - **영구 볼륨**: SQLite 캐시(`/data/cache.db`)는 WSL2 ext4 네임드 볼륨 `locomotive_data:/data`에 저장됩니다. 컨테이너가 비루트 UID `10001`로 실행되므로 DB 백업을 수동 복원할 때는 `chown -R 10001:10001 /data`로 소유권을 맞춰야 합니다.
 - **포트 바인딩**: `127.0.0.1:3001:3001`로 로컬호스트에만 바인딩되며, 외부 트래픽은 `cloudflared` 컨테이너를 통해서만 유입됩니다.
 
@@ -116,7 +116,7 @@ TUNNEL_TOKEN=your_cloudflare_tunnel_token
    - `DEPLOY_ENABLED=true`로 설정해야 `main` 브랜치 CI 성공 후 `deploy` 잡이 자동 실행됩니다.
    - 기본 `docker-compose.prod.yml` 외에 WSL2·다중 서비스 Compose 스택을 쓰는 경우 `DEPLOY_WSL_DISTRO`, `DEPLOY_PROJECT`, `DEPLOY_COMPOSE_FILE`, `DEPLOY_ENV_FILE`, `DEPLOY_SERVICE`, `DEPLOY_IMAGE_VAR`, `DEPLOY_PROXY_CONTAINER`, `DEPLOY_INTERNAL_HEALTH_URL`, `DEPLOY_HEALTH_URL` 변수로 재정의할 수 있습니다.
    - GitHub **Environments**에 `production` 환경을 만들고 배포 브랜치를 `main`으로 제한하는 것을 권장합니다.
-3. **GHCR 패키지 가시성**: `ghcr.io/hvboq/locomotive`가 Public이면 별도 설정 없이 pull 가능하며, Private으로 유지하는 경우 패키지 설정에서 이 저장소의 Actions 접근(`packages: read`)이 허용되어 있는지 확인하세요.
+3. **GHCR 패키지 가시성**: `ghcr.io/vaporlocomotive-dev/locomotive`가 Public이면 별도 설정 없이 pull 가능하며, Private으로 유지하는 경우 패키지 설정에서 이 저장소의 Actions 접근(`packages: read`)이 허용되어 있는지 확인하세요.
 4. **공개 저장소 보안 주의**: 공개(Public) 저장소에 연결된 self-hosted runner는 보안에 민감합니다. `cd.yml`은 `main` 브랜치 푸시·수동 실행만 허용하도록 제한되어 있으며, `production` 환경 보호 규칙(브랜치 제한/승인)과 호스트 격리를 함께 유지하세요.
 
 ## 주요 기능
