@@ -256,7 +256,9 @@ jobs:
           for ($i = 1; $i -le 15; $i++) {
             try {
               if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
-                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", 'if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 $1; else wget -qO- -T 5 $1; fi', "_", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
+                $safeUrl = $env:DEPLOY_INTERNAL_HEALTH_URL.Replace("'", "'\''")
+                $probeScript = "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 '$safeUrl'; else wget -qO- -T 5 '$safeUrl'; fi"
+                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", $probeScript) | Out-Null
                 if ($LASTEXITCODE -ne 0) {
                   throw "Internal health check failed (exit $LASTEXITCODE)"
                 }
