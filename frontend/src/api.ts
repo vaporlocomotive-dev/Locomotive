@@ -1,6 +1,8 @@
 import type {
   AuthMeResponse,
   BacklogResponse,
+  CacheDetailedStats,
+  CachePurgeResult,
   ConfigResponse,
   CreateJobResponse,
   JobDoneEvent,
@@ -54,15 +56,23 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export function fetchConfig(): Promise<ConfigResponse> {
-  return requestJson<ConfigResponse>('/api/config');
+  return requestJson<ConfigResponse>('api/config');
 }
 
 export function fetchAuthMe(): Promise<AuthMeResponse> {
-  return requestJson<AuthMeResponse>('/api/auth/me');
+  return requestJson<AuthMeResponse>('api/auth/me');
 }
 
 export async function logout(): Promise<void> {
-  await requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  await requestJson<{ ok: boolean }>('api/auth/logout', { method: 'POST' });
+}
+
+export function fetchCacheStats(): Promise<CacheDetailedStats> {
+  return requestJson<CacheDetailedStats>('api/cache/stats');
+}
+
+export function purgeExpiredCache(): Promise<CachePurgeResult> {
+  return requestJson<CachePurgeResult>('api/cache/purge-expired', { method: 'POST' });
 }
 
 export interface FetchBacklogParams {
@@ -88,14 +98,14 @@ export function fetchBacklog(params: FetchBacklogParams): Promise<BacklogRespons
   }
 
   const qs = search.toString();
-  return requestJson<BacklogResponse>(`/api/backlog${qs ? `?${qs}` : ''}`);
+  return requestJson<BacklogResponse>(`api/backlog${qs ? `?${qs}` : ''}`);
 }
 
 export function createMetacriticJob(
   appIds: number[],
   forceRefresh = false,
 ): Promise<CreateJobResponse> {
-  return requestJson<CreateJobResponse>('/api/metacritic/jobs', {
+  return requestJson<CreateJobResponse>('api/metacritic/jobs', {
     method: 'POST',
     body: JSON.stringify({
       app_ids: appIds,
@@ -115,7 +125,7 @@ export function subscribeMetacriticJob(
   jobId: string,
   handlers: MetacriticStreamHandlers,
 ): () => void {
-  const source = new EventSource(`/api/metacritic/jobs/${encodeURIComponent(jobId)}/events`, {
+  const source = new EventSource(`api/metacritic/jobs/${encodeURIComponent(jobId)}/events`, {
     withCredentials: true,
   });
 

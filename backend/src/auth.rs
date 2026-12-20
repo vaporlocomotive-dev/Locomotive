@@ -183,18 +183,30 @@ pub fn build_clear_cookie_header(is_https: bool) -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure}")
 }
 
-pub fn build_openid_state_cookie_header(state: &str, is_https: bool) -> String {
+pub fn openid_state_cookie_path(public_url: &str) -> String {
+    let base_path = Url::parse(public_url)
+        .ok()
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if base_path.is_empty() || base_path == "/" {
+        "/api/auth/steam/callback".to_string()
+    } else {
+        format!("{base_path}/api/auth/steam/callback")
+    }
+}
+
+pub fn build_openid_state_cookie_header(state: &str, public_url: &str, is_https: bool) -> String {
     let secure = if is_https { "; Secure" } else { "" };
+    let path = openid_state_cookie_path(public_url);
     format!(
-        "{OPENID_STATE_COOKIE_NAME}={state}; HttpOnly; Path=/api/auth/steam/callback; SameSite=Lax; Max-Age={OPENID_STATE_TTL_SECS}{secure}"
+        "{OPENID_STATE_COOKIE_NAME}={state}; HttpOnly; Path={path}; SameSite=Lax; Max-Age={OPENID_STATE_TTL_SECS}{secure}"
     )
 }
 
-pub fn build_clear_openid_state_cookie_header(is_https: bool) -> String {
+pub fn build_clear_openid_state_cookie_header(public_url: &str, is_https: bool) -> String {
     let secure = if is_https { "; Secure" } else { "" };
-    format!(
-        "{OPENID_STATE_COOKIE_NAME}=; HttpOnly; Path=/api/auth/steam/callback; SameSite=Lax; Max-Age=0{secure}"
-    )
+    let path = openid_state_cookie_path(public_url);
+    format!("{OPENID_STATE_COOKIE_NAME}=; HttpOnly; Path={path}; SameSite=Lax; Max-Age=0{secure}")
 }
 
 pub fn build_steam_openid_login_url(public_url: &str, state: &str) -> Result<String, AppError> {
@@ -205,6 +217,12 @@ pub fn build_steam_openid_login_url(public_url: &str, state: &str) -> Result<Str
     let mut return_to_url = Url::parse(&format!("{base}/api/auth/steam/callback"))
         .map_err(|e| AppError::Internal(format!("OpenID return_to URL 생성 실패: {e}")))?;
     return_to_url.query_pairs_mut().append_pair("state", state);
+    // Steam OpenID 2.0 expects realm to be the site origin with a trailing slash.
+    let realm = Url::parse(base)
+        .ok()
+        .map(|u| format!("{}/", u.origin().ascii_serialization()))
+        .filter(|r| !r.starts_with("null"))
+        .unwrap_or_else(|| format!("{base}/"));
 
     let mut url = Url::parse(STEAM_OPENID_ENDPOINT)
         .map_err(|e| AppError::Internal(format!("OpenID URL 생성 실패: {e}")))?;
@@ -212,7 +230,7 @@ pub fn build_steam_openid_login_url(public_url: &str, state: &str) -> Result<Str
         .append_pair("openid.ns", OPENID_NS)
         .append_pair("openid.mode", "checkid_setup")
         .append_pair("openid.return_to", return_to_url.as_str())
-        .append_pair("openid.realm", base)
+        .append_pair("openid.realm", &realm)
         .append_pair("openid.identity", OPENID_IDENTIFIER_SELECT)
         .append_pair("openid.claimed_id", OPENID_IDENTIFIER_SELECT);
 
@@ -927,6 +945,22 @@ mod tests {
         assert_eq!(
             extract_session_steam_id(&headers, TEST_SECRET, now + 1).as_deref(),
             Some("76561198012345678")
+        );
+    }
+
+    #[test]
+    fn openid_state_cookie_path_handles_root_and_subpath() {
+        assert_eq!(
+            openid_state_cookie_path("http://localhost:5173"),
+            "/api/auth/steam/callback"
+        );
+        assert_eq!(
+            openid_state_cookie_path("https://example.com/treasure-hunter"),
+            "/treasure-hunter/api/auth/steam/callback"
+        );
+        assert_eq!(
+            openid_state_cookie_path("https://example.com/treasure-hunter/"),
+            "/treasure-hunter/api/auth/steam/callback"
         );
     }
 }

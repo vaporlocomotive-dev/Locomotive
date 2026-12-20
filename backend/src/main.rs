@@ -10,11 +10,11 @@ mod steam;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::AppConfig;
-use crate::db::Db;
+use crate::db::{now_unix_secs, Db};
 use crate::metacritic::MetacriticJobManager;
 use crate::routes::{build_app, AppState};
 use crate::steam::SteamClient;
@@ -33,6 +33,18 @@ async fn main() {
     let db = Db::connect(&config.database_path)
         .await
         .expect("Failed to connect SQLite database");
+    match db.purge_expired(now_unix_secs()).await {
+        Ok(purged) => {
+            if purged.deleted_metacritic > 0 || purged.deleted_players > 0 {
+                info!(
+                    deleted_metacritic = purged.deleted_metacritic,
+                    deleted_players = purged.deleted_players,
+                    "Purged expired cache entries on startup"
+                );
+            }
+        }
+        Err(err) => warn!(error = ?err, "Failed to purge expired cache on startup"),
+    }
     let steam = SteamClient::new(config.steam_api_key.clone());
     let jobs = MetacriticJobManager::new();
 

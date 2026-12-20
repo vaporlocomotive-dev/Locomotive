@@ -1,6 +1,6 @@
 import { Bookmark, Clock, ExternalLink, Eye, EyeOff, History, Play } from 'lucide-react';
-import { formatLastPlayed, formatPlaytime } from '../format';
-import type { BacklogGame } from '../types';
+import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../format';
+import type { BacklogCriteria, BacklogGame } from '../types';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
@@ -9,6 +9,7 @@ import { ScoreBadge } from './ScoreBadge';
 
 interface GameCardProps {
   game: BacklogGame;
+  criteria?: BacklogCriteria;
   isBookmarked: boolean;
   isHidden: boolean;
   onOpenDetail: (game: BacklogGame) => void;
@@ -19,6 +20,7 @@ interface GameCardProps {
 
 export function GameCard({
   game,
+  criteria,
   isBookmarked,
   isHidden,
   onOpenDetail,
@@ -31,10 +33,11 @@ export function GameCard({
   const safeStoreUrl = sanitizeSteamStoreUrl(game.store_url);
   const safeLaunchUrl = sanitizeSteamLaunchUrl(game.launch_url);
 
+  const maxPlaytime = criteria?.max_playtime_mins ?? 60;
   const playtimeTone =
     game.playtime_forever === 0
       ? 'border-sky-500/35 bg-sky-950/85 text-sky-300'
-      : game.playtime_forever <= 60
+      : game.playtime_forever <= maxPlaytime
         ? 'border-amber-500/35 bg-amber-950/85 text-amber-300'
         : 'border-violet-500/40 bg-violet-950/85 text-violet-200';
 
@@ -73,7 +76,7 @@ export function GameCard({
           {game.is_dormant_over_year && (
             <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/40 bg-violet-950/85 px-2 py-0.5 text-[11px] font-semibold text-violet-200 backdrop-blur-sm">
               <History className="h-3 w-3" />
-              1년+ 미접속
+              {formatDormantBadge(criteria?.dormant_days, false)}
             </span>
           )}
         </div>

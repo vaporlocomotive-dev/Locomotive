@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatLastPlayed, formatPlaytime } from '../src/format.ts';
+import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../src/format.ts';
 import type { BacklogGame } from '../src/types.ts';
 import {
   buildGamesCsv,
   buildGamesMarkdown,
   buildInsightsShareText,
   computeLibraryInsights,
+  computeTreasureScore,
   filterAndSortGames,
   pickTreasureGame,
   type GameFilterOptions,
@@ -286,4 +287,81 @@ test('buildGamesCsv and buildGamesMarkdown escape fields and include details', (
   assert.equal(md.includes('Tester — 내 라이브러리에서 보물찾기 (1개)'), true);
   assert.equal(md.includes('메타크리틱 95'), true);
   assert.equal(md.includes('Steam 98%'), true);
+});
+
+test('computeTreasureScore blends scores, applies bonuses, caps at 100, and sorts treasure_desc', () => {
+  const capped = makeGame({
+    app_id: 1,
+    name: 'Masterpiece',
+    metacritic_score: 99,
+    steam_review_percent: 99,
+    playtime_forever: 0,
+  });
+  assert.equal(computeTreasureScore(capped), 100);
+
+  const dormant = makeGame({
+    app_id: 2,
+    name: 'Dormant',
+    metacritic_score: 80,
+    steam_review_percent: 90,
+    playtime_forever: 120,
+    is_dormant_over_year: true,
+  });
+  assert.equal(computeTreasureScore(dormant), 85);
+
+  const mcOnly = makeGame({
+    app_id: 3,
+    name: 'MC Only',
+    metacritic_score: 82,
+    steam_review_percent: null,
+    playtime_forever: 30,
+    is_dormant_over_year: false,
+  });
+  assert.equal(computeTreasureScore(mcOnly), 82);
+
+  const steamHighCount = makeGame({
+    app_id: 4,
+    name: 'Steam Popular',
+    metacritic_score: null,
+    steam_review_percent: 90,
+    steam_review_count: 100,
+    playtime_forever: 30,
+  });
+  assert.equal(computeTreasureScore(steamHighCount), 86.4);
+
+  const steamLowCount = makeGame({
+    app_id: 5,
+    name: 'Steam Niche',
+    metacritic_score: null,
+    steam_review_percent: 90,
+    steam_review_count: 99,
+    playtime_forever: 30,
+  });
+  assert.equal(computeTreasureScore(steamLowCount), 81);
+
+  const noScore = makeGame({
+    app_id: 6,
+    name: 'Unscored',
+    metacritic_score: null,
+    steam_review_percent: null,
+  });
+  assert.equal(computeTreasureScore(noScore), null);
+
+  const sorted = filterAndSortGames(
+    [noScore, steamLowCount, dormant, capped, steamHighCount, mcOnly],
+    { ...DEFAULT_FILTERS, sortBy: 'treasure_desc' },
+    new Set(),
+    new Set(),
+  );
+  assert.deepEqual(
+    sorted.map((g) => g.app_id),
+    [1, 4, 2, 3, 5, 6],
+  );
+});
+
+test('formatDormantBadge formats year multiples and custom day counts', () => {
+  assert.equal(formatDormantBadge(365, false), '1년+ 미접속');
+  assert.equal(formatDormantBadge(365, true), '1년+');
+  assert.equal(formatDormantBadge(180, false), '180일+ 미접속');
+  assert.equal(formatDormantBadge(730, true), '2년+');
 });

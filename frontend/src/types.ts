@@ -127,6 +127,7 @@ export interface JobDoneEvent {
 }
 
 export type SortOption =
+  | 'treasure_desc'
   | 'metacritic_desc'
   | 'metacritic_asc'
   | 'steam_review_desc'
@@ -140,3 +141,18 @@ export type SortOption =
 export type BucketFilter = 'all' | PlaytimeBucket;
 
 export type ViewMode = 'grid' | 'table';
+
+export interface CacheDetailedStats {
+  total_cached: number;
+  with_score: number;
+  without_score: number;
+  discounted_cached: number;
+  player_cached: number;
+  oldest_fetched_at: number | null;
+  newest_fetched_at: number | null;
+}
+
+export interface CachePurgeResult {
+  deleted_metacritic: number;
+  deleted_players: number;
+}

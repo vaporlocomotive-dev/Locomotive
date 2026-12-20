@@ -1,6 +1,6 @@
 import { Bookmark, ExternalLink, Eye, EyeOff, Play } from 'lucide-react';
-import { formatLastPlayed, formatPlaytime } from '../format';
-import type { BacklogGame } from '../types';
+import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../format';
+import type { BacklogCriteria, BacklogGame } from '../types';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
@@ -9,6 +9,7 @@ import { ScoreBadge } from './ScoreBadge';
 
 interface GameTableProps {
   games: BacklogGame[];
+  criteria?: BacklogCriteria;
   bookmarkedIds: ReadonlySet<number>;
   hiddenIds: ReadonlySet<number>;
   onOpenDetail: (game: BacklogGame) => void;
@@ -19,6 +20,7 @@ interface GameTableProps {
 
 export function GameTable({
   games,
+  criteria,
   bookmarkedIds,
   hiddenIds,
   onOpenDetail,
@@ -85,7 +87,7 @@ export function GameTable({
                           className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                             game.playtime_forever === 0
                               ? 'bg-sky-500/15 text-sky-300'
-                              : game.playtime_forever <= 60
+                              : game.playtime_forever <= (criteria?.max_playtime_mins ?? 60)
                                 ? 'bg-amber-500/15 text-amber-300'
                                 : 'bg-violet-500/15 text-violet-300'
                           }`}
@@ -94,7 +96,7 @@ export function GameTable({
                         </span>
                         {game.is_dormant_over_year && (
                           <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
-                            1년+
+                            {formatDormantBadge(criteria?.dormant_days, true)}
                           </span>
                         )}
                       </div>

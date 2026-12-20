@@ -53,3 +53,8 @@ export function formatLastPlayed(
     ? `${years}년 ${remMonths}개월 전 (${yyyyMm})`
     : `${years}년 전 (${yyyyMm})`;
 }
+
+export function formatDormantBadge(dormantDays = 365, short = false): string {
+  const label = dormantDays % 365 === 0 ? `${dormantDays / 365}년+` : `${dormantDays}일+`;
+  return short ? label : `${label} 미접속`;
+}

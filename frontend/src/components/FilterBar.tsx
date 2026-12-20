@@ -513,6 +513,7 @@ export function FilterBar({
           aria-label="정렬 기준"
           className="rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2 text-xs font-medium text-slate-200 outline-none focus:border-sky-500"
         >
+          <option value="treasure_desc">보물 추천순 (종합)</option>
           <option value="metacritic_desc">메타크리틱 높은 순</option>
           <option value="metacritic_asc">메타크리틱 낮은 순</option>
           <option value="steam_review_desc">Steam 평가 높은 순</option>

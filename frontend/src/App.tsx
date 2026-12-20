@@ -490,6 +490,7 @@ export function App() {
       }
       if (initialGenre) setSelectedGenre(initialGenre);
       if (
+        initialSort === 'treasure_desc' ||
         initialSort === 'metacritic_desc' ||
         initialSort === 'metacritic_asc' ||
         initialSort === 'steam_review_desc' ||
@@ -713,6 +714,11 @@ export function App() {
     return backlog.games.find((g) => g.app_id === detailAppId) ?? null;
   }, [backlog, detailAppId]);
 
+  const detailIndex = useMemo(() => {
+    if (detailAppId === null) return -1;
+    return visibleGames.findIndex((g) => g.app_id === detailAppId);
+  }, [detailAppId, visibleGames]);
+
   const pickedGame = useMemo(() => {
     if (!backlog || pickedAppId === null) return null;
     return visibleGames.find((g) => g.app_id === pickedAppId) ?? null;
@@ -868,6 +874,7 @@ export function App() {
     <div className="min-h-screen">
       <Header
         player={backlog?.player ?? null}
+        criteria={backlog?.criteria}
         authenticated={authenticated}
         onSwitchAccount={handleSwitchAccount}
         onLogout={handleLogout}
@@ -1016,6 +1023,7 @@ export function App() {
                       <GameCard
                         key={game.app_id}
                         game={game}
+                        criteria={backlog.criteria}
                         isBookmarked={bookmarkedIds.has(game.app_id)}
                         isHidden={hiddenIds.has(game.app_id)}
                         onOpenDetail={(g) => setDetailAppId(g.app_id)}
@@ -1028,6 +1036,7 @@ export function App() {
                 ) : (
                   <GameTable
                     games={pagedGames}
+                    criteria={backlog.criteria}
                     bookmarkedIds={bookmarkedIds}
                     hiddenIds={hiddenIds}
                     onOpenDetail={(g) => setDetailAppId(g.app_id)}
@@ -1065,10 +1074,21 @@ export function App() {
 
       <GameDetailModal
         game={detailGame}
+        criteria={backlog?.criteria}
+        currentIndex={detailIndex}
+        totalCount={visibleGames.length}
         isBookmarked={detailGame ? bookmarkedIds.has(detailGame.app_id) : false}
         isHidden={detailGame ? hiddenIds.has(detailGame.app_id) : false}
         isRefreshing={isStreaming}
         onClose={() => setDetailAppId(null)}
+        onPrevGame={
+          detailIndex > 0 ? () => setDetailAppId(visibleGames[detailIndex - 1].app_id) : undefined
+        }
+        onNextGame={
+          detailIndex >= 0 && detailIndex < visibleGames.length - 1
+            ? () => setDetailAppId(visibleGames[detailIndex + 1].app_id)
+            : undefined
+        }
         onToggleBookmark={toggleBookmark}
         onToggleHidden={toggleHidden}
         onRefreshSingle={(appId) => void startMetacriticStream([appId], authenticated)}

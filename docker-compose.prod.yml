@@ -1,0 +1,31 @@
+name: locomotive
+
+services:
+  app:
+    image: ${APP_IMAGE:-ghcr.io/hvboq/locomotive:latest}
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      BIND_ADDR: "0.0.0.0"
+      PORT: "3001"
+      PUBLIC_URL: "${PUBLIC_URL:?Set PUBLIC_URL in .env (e.g. https://steam.example.com)}"
+      STEAM_API_KEY: "${STEAM_API_KEY:-}"
+      SESSION_SECRET: "${SESSION_SECRET:?Set SESSION_SECRET in .env}"
+      DATABASE_PATH: "/data/cache.db"
+      FRONTEND_DIST_DIR: "/app/frontend/dist"
+      RUST_LOG: "${RUST_LOG:-info,steam_metacritic_backend=info}"
+    volumes:
+      - locomotive_data:/data
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?Set TUNNEL_TOKEN in .env}"
+    depends_on:
+      - app
+    restart: unless-stopped
+
+volumes:
+  locomotive_data:

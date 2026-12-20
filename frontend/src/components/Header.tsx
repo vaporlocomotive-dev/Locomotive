@@ -1,9 +1,11 @@
 import { ExternalLink, Gem, LogOut, RefreshCw, Sparkles } from 'lucide-react';
-import type { PlayerProfile } from '../types';
+import { formatPlaytime } from '../format';
+import type { BacklogCriteria, PlayerProfile } from '../types';
 import { sanitizeSteamImageUrl, sanitizeSteamProfileUrl } from '../utils/url';
 
 interface HeaderProps {
   player: PlayerProfile | null;
+  criteria?: BacklogCriteria;
   authenticated: boolean;
   onSwitchAccount: () => void;
   onLogout: () => void;
@@ -11,10 +13,23 @@ interface HeaderProps {
 
 export function Header({
   player,
+  criteria,
   authenticated,
   onSwitchAccount,
   onLogout,
 }: HeaderProps) {
+  let subtitle =
+    '미플레이(0분) · 1시간 이하(1~60분) · 1년 이상 미접속 게임 메타크리틱 & 개요 탐색';
+  if (criteria && (criteria.max_playtime_mins !== 60 || criteria.dormant_days !== 365)) {
+    const dormantText =
+      criteria.dormant_days % 365 === 0
+        ? `${criteria.dormant_days / 365}년 이상`
+        : `${criteria.dormant_days}일 이상`;
+    subtitle =
+      criteria.max_playtime_mins === 0
+        ? `미플레이(0분) · ${dormantText} 미접속 게임 메타크리틱 & 개요 탐색`
+        : `미플레이(0분) · ${formatPlaytime(criteria.max_playtime_mins)} 이하(1~${criteria.max_playtime_mins}분) · ${dormantText} 미접속 게임 메타크리틱 & 개요 탐색`;
+  }
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0b111d]/85 backdrop-blur-md">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
@@ -31,9 +46,7 @@ export function Header({
                 Steam × Metacritic
               </span>
             </div>
-            <p className="text-xs text-slate-400">
-              미플레이(0분) · 1시간 이하(1~60분) · 1년 이상 미접속 게임 메타크리틱 &amp; 개요 탐색
-            </p>
+            <p className="text-xs text-slate-400">{subtitle}</p>
           </div>
         </div>
 

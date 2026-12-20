@@ -66,8 +66,38 @@ function compareByNullableNumber(
   return 0;
 }
 
+export function computeTreasureScore(game: BacklogGame): number | null {
+  const mc = game.metacritic_score;
+  const sr = game.steam_review_percent;
+  if (mc === null && sr === null) return null;
+
+  let base: number;
+  if (mc !== null && sr !== null) {
+    base = mc * 0.6 + sr * 0.4;
+  } else if (mc !== null) {
+    base = mc;
+  } else {
+    base = sr! * ((game.steam_review_count ?? 0) >= 100 ? 0.96 : 0.9);
+  }
+
+  const bonus = game.playtime_forever === 0 ? 2 : game.is_dormant_over_year ? 1 : 0;
+  return Math.min(100, Math.round((base + bonus) * 10) / 10);
+}
+
 export function compareGames(a: BacklogGame, b: BacklogGame, sortBy: SortOption): number {
   switch (sortBy) {
+    case 'treasure_desc': {
+      const scoreDiff = compareByNullableNumber(
+        computeTreasureScore(a),
+        computeTreasureScore(b),
+        true,
+      );
+      if (scoreDiff !== 0) return scoreDiff;
+      const mcDiff = compareByNullableNumber(a.metacritic_score, b.metacritic_score, true);
+      if (mcDiff !== 0) return mcDiff;
+      const srDiff = compareByNullableNumber(a.steam_review_percent, b.steam_review_percent, true);
+      return srDiff !== 0 ? srDiff : a.name.localeCompare(b.name);
+    }
     case 'metacritic_desc': {
       const diff = compareByNullableNumber(a.metacritic_score, b.metacritic_score, true);
       return diff !== 0 ? diff : a.name.localeCompare(b.name);
