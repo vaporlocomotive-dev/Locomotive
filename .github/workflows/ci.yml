@@ -11,12 +11,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   pick-runner:
     name: Select Runner
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
@@ -24,6 +25,7 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          ORG_NAME: ${{ github.repository_owner }}
         run: |
           if [ "${{ github.event_name }}" != "push" ] || [ "${{ github.ref }}" != "refs/heads/main" ]; then
             echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
@@ -34,12 +36,17 @@ jobs:
             echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          online=$(curl -fsSL \
+          if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/orgs/vaporlocomotive-dev/actions/runners" \
-            | jq '[.runners[] | select(.status == "online" and (.labels | map(.name) | index("main-pc")))] | length' 2>/dev/null || echo 0)
-          echo "main-pc online runners: ${online:-0}"
+            "https://api.github.com/orgs/${ORG_NAME}/actions/runners?per_page=100"); then
+            online=$(printf '%s' "$response" \
+              | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) as $l | ($l | index("main-pc")) and ($l | index("isolated"))))] | length' 2>/dev/null || echo 0)
+          else
+            echo "::warning::Failed to query runners for org ${ORG_NAME}; falling back to ubuntu-latest"
+            online=0
+          fi
+          echo "main-pc isolated online runners: ${online:-0}"
           if [ "${online:-0}" -gt 0 ]; then
             echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
           else
@@ -56,10 +63,12 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Ensure rustup (for minimal self-hosted runners)
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -82,6 +91,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
