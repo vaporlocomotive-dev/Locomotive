@@ -1,0 +1,324 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  build-and-push:
+    name: Build & Push Docker Image (linux/amd64)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+      image_ref: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - id: meta
+        name: Compute image metadata
+        env:
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${TARGET_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to Windows Home Server
+    needs: build-and-push
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 15
+    runs-on: [self-hosted, windows, X64]
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_REPO: ${{ needs.build-and-push.outputs.image }}
+      IMAGE_REF: ${{ needs.build-and-push.outputs.image_ref }}
+      DEPLOY_WSL_DISTRO: ${{ vars.DEPLOY_WSL_DISTRO || '' }}
+      DEPLOY_PROJECT: ${{ vars.DEPLOY_PROJECT || '' }}
+      DEPLOY_COMPOSE_FILE: ${{ vars.DEPLOY_COMPOSE_FILE || 'docker-compose.prod.yml' }}
+      DEPLOY_ENV_FILE: ${{ vars.DEPLOY_ENV_FILE || 'C:\locomotive\.env' }}
+      DEPLOY_SERVICE: ${{ vars.DEPLOY_SERVICE || 'app' }}
+      DEPLOY_IMAGE_VAR: ${{ vars.DEPLOY_IMAGE_VAR || 'APP_IMAGE' }}
+      DEPLOY_PROXY_CONTAINER: ${{ vars.DEPLOY_PROXY_CONTAINER || '' }}
+      DEPLOY_INTERNAL_HEALTH_URL: ${{ vars.DEPLOY_INTERNAL_HEALTH_URL || '' }}
+      DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL || 'http://127.0.0.1:3001/api/health' }}
+    steps:
+      - if: ${{ vars.DEPLOY_COMPOSE_FILE == '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: docker-compose.prod.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Login to GHCR
+        shell: powershell
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
+            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_COMPOSE_FILE
+            if ($LASTEXITCODE -ne 0) {
+              throw "Compose file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_COMPOSE_FILE"
+            }
+            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_ENV_FILE
+            if ($LASTEXITCODE -ne 0) {
+              throw "Env file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_ENV_FILE"
+            }
+
+            $skipLogin = $false
+            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker manifest inspect $env:IMAGE_REF *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Image is publicly readable; skipping GHCR login."
+              $skipLogin = $true
+            }
+
+            if (-not $skipLogin) {
+              $prevWslEnv = $env:WSLENV
+              $env:WSLENV = if ([string]::IsNullOrWhiteSpace($prevWslEnv)) {
+                "GHCR_USER/u:GHCR_TOKEN/u"
+              } else {
+                "$($prevWslEnv.TrimEnd(':')):GHCR_USER/u:GHCR_TOKEN/u"
+              }
+              try {
+                wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec sh -c 'printf ''%s'' \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$GHCR_USER\" --password-stdin'
+                if ($LASTEXITCODE -ne 0) {
+                  throw "docker login in WSL failed (exit $LASTEXITCODE)"
+                }
+              } finally {
+                $env:WSLENV = $prevWslEnv
+              }
+            }
+          } else {
+            if (-not (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE)) {
+              throw "Env file not found: $env:DEPLOY_ENV_FILE"
+            }
+            docker manifest inspect $env:IMAGE_REF *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Image is publicly readable; skipping GHCR login."
+            } else {
+              $prevInputEnc = $null
+              $prevOutputEnc = $OutputEncoding
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              try {
+                try {
+                  $prevInputEnc = [Console]::InputEncoding
+                  [Console]::InputEncoding = $utf8NoBom
+                } catch {}
+                $OutputEncoding = $utf8NoBom
+                $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
+                if ($LASTEXITCODE -ne 0) {
+                  throw "docker login failed (exit $LASTEXITCODE)"
+                }
+              } finally {
+                if ($null -ne $prevInputEnc) {
+                  try { [Console]::InputEncoding = $prevInputEnc } catch {}
+                }
+                $OutputEncoding = $prevOutputEnc
+              }
+            }
+          }
+
+      - name: Pull, deploy & health check
+        shell: powershell
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $ErrorActionPreference = "Continue"
+
+          function Invoke-Docker {
+            param([string[]]$DockerArgs)
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker @DockerArgs
+            } else {
+              docker @DockerArgs
+            }
+          }
+
+          function Invoke-ComposeWithImage {
+            param(
+              [string]$ImageValue,
+              [string[]]$ComposeArgs
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- env "$($env:DEPLOY_IMAGE_VAR)=$ImageValue" docker compose @ComposeArgs
+            } else {
+              [Environment]::SetEnvironmentVariable($env:DEPLOY_IMAGE_VAR, $ImageValue, "Process")
+              docker compose @ComposeArgs
+            }
+          }
+
+          $baseComposeArgs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROJECT)) {
+            $baseComposeArgs += @("-p", $env:DEPLOY_PROJECT)
+          }
+          $baseComposeArgs += @("-f", $env:DEPLOY_COMPOSE_FILE, "--env-file", $env:DEPLOY_ENV_FILE)
+
+          $prevContainer = (Invoke-Docker (@("compose") + $baseComposeArgs + @("ps", "-q", $env:DEPLOY_SERVICE)) 2>$null | Select-Object -First 1)
+          $prevImage = $null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevContainer)) {
+            $inspected = (Invoke-Docker @("inspect", "--format", "{{.Config.Image}}", $prevContainer.Trim()) 2>$null | Select-Object -First 1)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($inspected)) {
+              $prevImage = $inspected.Trim()
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull", $env:DEPLOY_SERVICE))
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker compose pull $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
+            }
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-deps", $env:DEPLOY_SERVICE))
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker compose up $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
+            }
+            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
+            if ($LASTEXITCODE -ne 0) {
+              throw "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
+            }
+          } else {
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull"))
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker compose pull failed (exit $LASTEXITCODE)"
+            }
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--remove-orphans"))
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker compose up failed (exit $LASTEXITCODE)"
+            }
+          }
+
+          $healthy = $false
+          for ($i = 1; $i -le 15; $i++) {
+            try {
+              if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
+                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "curl", "-fsS", "--max-time", "5", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Internal health check failed (exit $LASTEXITCODE)"
+                }
+              }
+              $res = Invoke-RestMethod -UseBasicParsing -Uri $env:DEPLOY_HEALTH_URL -TimeoutSec 10 -ErrorAction Stop
+              if ($res.ok -eq $true) {
+                $healthy = $true
+                Write-Host "Health check passed on attempt $i"
+                break
+              }
+            } catch {
+              Write-Host "Waiting for backend (attempt $i/15): $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $healthy) {
+            Invoke-Docker (@("compose") + $baseComposeArgs + @("logs", "--tail=50", $env:DEPLOY_SERVICE))
+            if (-not [string]::IsNullOrWhiteSpace($prevImage) -and $prevImage -ne $env:IMAGE_REF) {
+              Write-Warning "Health check failed; rolling back $($env:DEPLOY_SERVICE) to $prevImage"
+              Invoke-ComposeWithImage -ImageValue $prevImage -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-build", "--no-deps", $env:DEPLOY_SERVICE))
+              if ($LASTEXITCODE -eq 0) {
+                if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
+                  Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
+                }
+                Write-Warning "Rollback command succeeded for $prevImage"
+              } else {
+                Write-Warning "Rollback command failed (exit $LASTEXITCODE) for $prevImage"
+              }
+            }
+            throw "Backend health check failed at $env:DEPLOY_HEALTH_URL"
+          }
+
+          Invoke-Docker @("tag", $env:IMAGE_REF, "$($env:IMAGE_REPO):latest")
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Failed to update local :latest tag (exit $LASTEXITCODE)"
+          }
+
+      - name: Clean up old app images & logout
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Invoke-Docker {
+            param([string[]]$DockerArgs)
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker @DockerArgs
+            } else {
+              docker @DockerArgs
+            }
+          }
+
+          $baseComposeArgs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROJECT)) {
+            $baseComposeArgs += @("-p", $env:DEPLOY_PROJECT)
+          }
+          $baseComposeArgs += @("-f", $env:DEPLOY_COMPOSE_FILE, "--env-file", $env:DEPLOY_ENV_FILE)
+
+          $activeImageId = $null
+          $activeContainer = (Invoke-Docker (@("compose") + $baseComposeArgs + @("ps", "-q", $env:DEPLOY_SERVICE)) 2>$null | Select-Object -First 1)
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($activeContainer)) {
+            $inspectedId = (Invoke-Docker @("inspect", "--format", "{{.Image}}", $activeContainer.Trim()) 2>$null | Select-Object -First 1)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($inspectedId)) {
+              $activeImageId = $inspectedId.Trim()
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($activeImageId) -and -not [string]::IsNullOrWhiteSpace($env:IMAGE_REPO)) {
+            $rawIds = Invoke-Docker @("image", "ls", "--no-trunc", "--format", "{{.ID}}", $env:IMAGE_REPO) 2>$null
+            if ($LASTEXITCODE -eq 0 -and $null -ne $rawIds) {
+              $imageIds = @($rawIds | Select-Object -Unique)
+              foreach ($id in $imageIds) {
+                if (-not [string]::IsNullOrWhiteSpace($id) -and $id.Trim() -ne $activeImageId) {
+                  Invoke-Docker @("image", "rm", $id.Trim()) 2>$null | Out-Null
+                }
+              }
+            }
+          }
+
+          Invoke-Docker @("image", "prune", "-f") | Out-Null
+          Invoke-Docker @("logout", "ghcr.io") | Out-Null
+          exit 0

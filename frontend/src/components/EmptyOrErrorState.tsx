@@ -1,4 +1,4 @@
-import { AlertTriangle, Lock, RotateCcw, SearchX, Sparkles } from 'lucide-react';
+import { AlertTriangle, ExternalLink, Lock, RotateCcw, SearchX, Sparkles } from 'lucide-react';
 
 interface EmptyOrErrorStateProps {
   errorCode?: string | null;
@@ -62,11 +62,21 @@ export function EmptyOrErrorState({
                 <strong>프로필 수정 &gt; 공개 설정</strong> 메뉴를 엽니다.
               </li>
               <li>
-                <strong>게임 세부 정보</strong> 항목을 <strong>공개</strong>로 변경합니다.
+                <strong>게임 세부 정보</strong> 항목을 <strong>공개</strong>로 변경하고, 총 플레이
+                시간 비공개 체크를 해제합니다.
               </li>
-              <li>잠시 후 아래 다시 시도 버튼을 눌러 주세요.</li>
+              <li>자동 저장된 뒤 잠시 후 아래 다시 시도 버튼을 눌러 주세요.</li>
             </ol>
             <div className="mt-4 flex flex-wrap gap-2">
+              <a
+                href="https://steamcommunity.com/my/edit/settings"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/25"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Steam 공개 설정 열기
+              </a>
               {onRetry && (
                 <button
                   type="button"

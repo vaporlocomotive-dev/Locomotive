@@ -13,11 +13,31 @@ pub struct AppConfig {
     pub frontend_dist_dir: PathBuf,
 }
 
+pub fn candidate_env_files(env_file: Option<&str>, app_env: Option<&str>) -> Vec<String> {
+    if let Some(explicit) = env_file.map(str::trim).filter(|v| !v.is_empty()) {
+        return vec![explicit.to_string()];
+    }
+    if let Some(env_name) = app_env.map(str::trim).filter(|v| !v.is_empty()) {
+        return vec![
+            format!(".env.{env_name}"),
+            format!("../.env.{env_name}"),
+            ".env".to_string(),
+            "../.env".to_string(),
+        ];
+    }
+    vec![".env".to_string(), "../.env".to_string()]
+}
+
 impl AppConfig {
     /// Load configuration from environment variables and optional `.env` files.
+    ///
+    /// Precedence (highest first): process env vars -> `ENV_FILE` (strict single file)
+    /// -> `.env.{APP_ENV}` / `../.env.{APP_ENV}` -> `.env` / `../.env`.
     pub fn from_env() -> Self {
-        if dotenvy::dotenv().is_err() {
-            let _ = dotenvy::from_filename("../.env");
+        let env_file = env::var("ENV_FILE").ok();
+        let app_env = env::var("APP_ENV").ok();
+        for path in candidate_env_files(env_file.as_deref(), app_env.as_deref()) {
+            let _ = dotenvy::from_filename(&path);
         }
 
         let port = env::var("PORT")
@@ -70,5 +90,39 @@ impl AppConfig {
 
     pub fn is_https(&self) -> bool {
         self.public_url.starts_with("https://")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_env_files;
+
+    #[test]
+    fn candidate_env_files_defaults_to_dotenv_pair() {
+        assert_eq!(candidate_env_files(None, None), vec![".env", "../.env"]);
+        assert_eq!(
+            candidate_env_files(Some("  "), Some("")),
+            vec![".env", "../.env"]
+        );
+    }
+
+    #[test]
+    fn candidate_env_files_prefers_app_env_specific_files() {
+        assert_eq!(
+            candidate_env_files(None, Some("development")),
+            vec![".env.development", "../.env.development", ".env", "../.env"]
+        );
+        assert_eq!(
+            candidate_env_files(None, Some(" production ")),
+            vec![".env.production", "../.env.production", ".env", "../.env"]
+        );
+    }
+
+    #[test]
+    fn candidate_env_files_uses_only_explicit_env_file() {
+        assert_eq!(
+            candidate_env_files(Some(" /etc/locomotive.env "), Some("production")),
+            vec!["/etc/locomotive.env"]
+        );
     }
 }
