@@ -72,7 +72,7 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     timeout-minutes: 15
-    runs-on: [self-hosted, windows, X64]
+    runs-on: [self-hosted, windows, X64, locomotive]
     permissions:
       contents: read
       packages: read
@@ -195,6 +195,26 @@ jobs:
             }
           }
 
+          function Invoke-ProxyReloadIfNginx {
+            param([switch]$WarnOnly)
+            if ([string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
+              return
+            }
+            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", "command -v nginx >/dev/null 2>&1") | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
+              if ($LASTEXITCODE -ne 0) {
+                if ($WarnOnly) {
+                  Write-Warning "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
+                } else {
+                  throw "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
+                }
+              }
+            } else {
+              Write-Host "Proxy container '$($env:DEPLOY_PROXY_CONTAINER)' is not nginx (e.g. Caddy resolves Docker DNS dynamically); skipping reload."
+            }
+          }
+
           $baseComposeArgs = @()
           if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROJECT)) {
             $baseComposeArgs += @("-p", $env:DEPLOY_PROJECT)
@@ -210,7 +230,8 @@ jobs:
             }
           }
 
-          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
+          $singleServiceMode = (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROJECT)) -or ($env:DEPLOY_COMPOSE_FILE -ne "docker-compose.prod.yml") -or (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER))
+          if ($singleServiceMode) {
             Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull", $env:DEPLOY_SERVICE))
             if ($LASTEXITCODE -ne 0) {
               throw "docker compose pull $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
@@ -219,10 +240,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "docker compose up $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
             }
-            Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
-            if ($LASTEXITCODE -ne 0) {
-              throw "nginx reload failed on $($env:DEPLOY_PROXY_CONTAINER) (exit $LASTEXITCODE)"
-            }
+            Invoke-ProxyReloadIfNginx
           } else {
             Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull"))
             if ($LASTEXITCODE -ne 0) {
@@ -238,7 +256,7 @@ jobs:
           for ($i = 1; $i -le 15; $i++) {
             try {
               if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
-                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "curl", "-fsS", "--max-time", "5", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
+                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", 'if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 $1; else wget -qO- -T 5 $1; fi', "_", $env:DEPLOY_INTERNAL_HEALTH_URL) | Out-Null
                 if ($LASTEXITCODE -ne 0) {
                   throw "Internal health check failed (exit $LASTEXITCODE)"
                 }
@@ -261,9 +279,7 @@ jobs:
               Write-Warning "Health check failed; rolling back $($env:DEPLOY_SERVICE) to $prevImage"
               Invoke-ComposeWithImage -ImageValue $prevImage -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-build", "--no-deps", $env:DEPLOY_SERVICE))
               if ($LASTEXITCODE -eq 0) {
-                if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER)) {
-                  Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "nginx", "-s", "reload")
-                }
+                Invoke-ProxyReloadIfNginx -WarnOnly
                 Write-Warning "Rollback command succeeded for $prevImage"
               } else {
                 Write-Warning "Rollback command failed (exit $LASTEXITCODE) for $prevImage"
@@ -313,12 +329,12 @@ jobs:
               $imageIds = @($rawIds | Select-Object -Unique)
               foreach ($id in $imageIds) {
                 if (-not [string]::IsNullOrWhiteSpace($id) -and $id.Trim() -ne $activeImageId) {
-                  Invoke-Docker @("image", "rm", $id.Trim()) 2>$null | Out-Null
+                  Invoke-Docker @("image", "rm", "-f", $id.Trim()) 2>$null | Out-Null
                 }
               }
             }
           }
 
-          Invoke-Docker @("image", "prune", "-f") | Out-Null
+          Invoke-Docker @("image", "prune", "-f", "--filter", "label=org.opencontainers.image.source=https://github.com/${{ github.repository }}") | Out-Null
           Invoke-Docker @("logout", "ghcr.io") | Out-Null
           exit 0
