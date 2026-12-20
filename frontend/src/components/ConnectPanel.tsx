@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { ConfigResponse } from '../types';
 import type { RecentProfile } from '../utils/storage';
+import { sanitizeSteamImageUrl } from '../utils/url';
 
 interface ConnectPanelProps {
   config: ConfigResponse | null;
@@ -246,7 +247,9 @@ export function ConnectPanel({
             <span>최근 조회한 라이브러리</span>
           </div>
           <div className="flex flex-wrap gap-2.5">
-            {recentProfiles.map((profile) => (
+            {recentProfiles.map((profile) => {
+              const safeAvatarUrl = sanitizeSteamImageUrl(profile.avatar_url);
+              return (
               <div
                 key={profile.steam_id}
                 className="group inline-flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/75 p-1.5 pr-2 transition hover:border-sky-500/40"
@@ -257,9 +260,9 @@ export function ConnectPanel({
                   onClick={() => onSelectRecentProfile(profile)}
                   className="inline-flex items-center gap-2 text-left disabled:opacity-50"
                 >
-                  {profile.avatar_url ? (
+                  {safeAvatarUrl ? (
                     <img
-                      src={profile.avatar_url}
+                      src={safeAvatarUrl}
                       alt={profile.persona_name}
                       className="h-7 w-7 rounded-lg object-cover"
                     />
@@ -291,7 +294,8 @@ export function ConnectPanel({
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

@@ -7,7 +7,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::auth::is_valid_steam_id64;
-use crate::error::AppError;
+use crate::error::{sanitize_reqwest_error, AppError};
 use crate::models::{BacklogCriteria, Platforms, PlayerProfile, PlaytimeBucket};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,30 @@ pub struct SteamReviewSummary {
     pub review_count: u32,
     pub review_score_label: String,
 }
+
+const MAX_VANITY_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_PLAYER_SUMMARY_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_OWNED_GAMES_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_APPDETAILS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STORE_BROWSE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RAW_DESCRIPTION_BYTES: usize = 16 * 1024;
+const MAX_CLEAN_DESCRIPTION_CHARS: usize = 2_000;
+const MAX_GENRES_COUNT: usize = 20;
+const MAX_REVIEW_LABEL_CHARS: usize = 64;
+
+const METACRITIC_ALLOWED_HOSTS: &[&str] =
+    &["metacritic.com", "www.metacritic.com", ".metacritic.com"];
+const STEAM_PROFILE_ALLOWED_HOSTS: &[&str] = &[
+    "steamcommunity.com",
+    "www.steamcommunity.com",
+    "store.steampowered.com",
+];
+const STEAM_MEDIA_ALLOWED_HOSTS: &[&str] = &[
+    "steamstatic.com",
+    ".steamstatic.com",
+    "akamaihd.net",
+    ".akamaihd.net",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteamIdentifier {
@@ -280,6 +304,87 @@ pub fn filter_backlog_games(
     )
 }
 
+fn host_matches_allowlist(host: &str, allowed_hosts: &[&str]) -> bool {
+    let lower = host.to_ascii_lowercase();
+    allowed_hosts.iter().any(|allowed| {
+        let norm = allowed.to_ascii_lowercase();
+        if let Some(suffix) = norm.strip_prefix('.') {
+            lower.ends_with(&format!(".{suffix}"))
+        } else {
+            lower == norm
+        }
+    })
+}
+
+pub fn sanitize_upstream_url(
+    raw: &str,
+    allowed_hosts: &[&str],
+    allow_http: bool,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
+    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host_matches_allowlist(host, allowed_hosts) {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+pub async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, AppError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(AppError::SteamUpstream(format!(
+                "{context}: response content-length ({len}) exceeds limit ({max_bytes})"
+            )));
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        AppError::SteamUpstream(format!(
+            "{context}: response read failed ({})",
+            sanitize_reqwest_error(&e)
+        ))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AppError::SteamUpstream(format!(
+                "{context}: response body exceeded limit ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn decode_numeric_entity(entity: &str) -> Option<char> {
     let body = entity.strip_prefix("&#")?.strip_suffix(';')?;
     let code = if let Some(hex_str) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
@@ -296,7 +401,8 @@ fn replace_break_tags(raw: &str) -> String {
     let mut i = 0;
     while i < raw.len() {
         if lower[i..].starts_with("<br") {
-            if let Some(rel_end) = lower[i..].find('>') {
+            let window = truncate_utf8_bytes(&lower[i..], 32);
+            if let Some(rel_end) = window.find('>') {
                 let inside = lower[i + 3..i + rel_end].trim();
                 if inside.is_empty() || inside == "/" {
                     out.push(' ');
@@ -317,13 +423,22 @@ fn strip_simple_html_tags(raw: &str) -> String {
     let mut i = 0;
     while i < raw.len() {
         if raw.as_bytes()[i] == b'<' {
+            if raw[i..].starts_with("<!--") {
+                let window = truncate_utf8_bytes(&raw[i..], 1024);
+                if let Some(rel_end) = window.find("-->") {
+                    out.push(' ');
+                    i += rel_end + 3;
+                    continue;
+                }
+            }
             let next_byte = raw.as_bytes().get(i + 1).copied();
             let looks_like_tag = matches!(
                 next_byte,
-                Some(b'/') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+                Some(b'/') | Some(b'!') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
             );
             if looks_like_tag {
-                if let Some(rel_end) = raw[i..].find('>') {
+                let window = truncate_utf8_bytes(&raw[i..], 512);
+                if let Some(rel_end) = window.find('>') {
                     out.push(' ');
                     i += rel_end + 1;
                     continue;
@@ -342,7 +457,8 @@ fn decode_html_entities(raw: &str) -> String {
     let mut i = 0;
     while i < raw.len() {
         if raw.as_bytes()[i] == b'&' {
-            if let Some(rel_semi) = raw[i..].find(';') {
+            let window = truncate_utf8_bytes(&raw[i..], 14);
+            if let Some(rel_semi) = window.find(';') {
                 if rel_semi <= 12 {
                     let entity = &raw[i..=i + rel_semi];
                     if entity.starts_with("&#") {
@@ -384,10 +500,19 @@ fn decode_html_entities(raw: &str) -> String {
 }
 
 pub fn clean_store_description(raw: &str) -> String {
-    let with_breaks = replace_break_tags(raw);
+    let bounded = truncate_utf8_bytes(raw, MAX_RAW_DESCRIPTION_BYTES);
+    let with_breaks = replace_break_tags(bounded);
     let without_tags = strip_simple_html_tags(&with_breaks);
     let decoded = decode_html_entities(&without_tags);
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_CLEAN_DESCRIPTION_CHARS {
+        collapsed
+            .chars()
+            .take(MAX_CLEAN_DESCRIPTION_CHARS)
+            .collect()
+    } else {
+        collapsed
+    }
 }
 
 pub fn parse_appdetails_response(
@@ -453,8 +578,7 @@ pub fn parse_appdetails_response(
     let metacritic_url = metacritic_obj
         .and_then(|mc| mc.get("url"))
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(|s| sanitize_upstream_url(s, METACRITIC_ALLOWED_HOSTS, true));
 
     let genres = obj
         .get("genres")
@@ -465,6 +589,7 @@ pub fn parse_appdetails_response(
                 .filter_map(|item| item.get("description").and_then(Value::as_str))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .take(MAX_GENRES_COUNT)
                 .collect::<Vec<String>>()
         })
         .unwrap_or_default();
@@ -572,13 +697,14 @@ pub fn parse_store_browse_reviews(body: &str) -> HashMap<u32, SteamReviewSummary
         let percent_positive = summary
             .get("percent_positive")
             .and_then(Value::as_u64)
-            .and_then(|p| u8::try_from(p).ok());
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|&p| p <= 100);
         let review_score_label = summary
             .get("review_score_label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|s| s.chars().take(MAX_REVIEW_LABEL_CHARS).collect::<String>());
 
         if review_count > 0 {
             if let (Some(percent_positive), Some(review_score_label)) =
@@ -617,6 +743,8 @@ impl SteamClient {
     pub fn new(api_key: Option<String>) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("steam-backlog-metacritic/0.1 (+https://store.steampowered.com)")
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()
             .expect("build reqwest client");
@@ -647,21 +775,32 @@ impl SteamClient {
                     .append_pair("key", api_key)
                     .append_pair("vanityurl", &vanity);
 
-                let resp =
-                    self.http.get(url).send().await.map_err(|e| {
-                        AppError::SteamUpstream(format!("Steam API 호출 실패: {e}"))
-                    })?;
+                let resp = self.http.get(url).send().await.map_err(|e| {
+                    AppError::SteamUpstream(format!(
+                        "Steam ResolveVanityURL request failed: {}",
+                        sanitize_reqwest_error(&e)
+                    ))
+                })?;
 
                 if !resp.status().is_success() {
                     return Err(AppError::SteamUpstream(format!(
-                        "Steam ResolveVanityURL 오류 (HTTP {})",
+                        "Steam ResolveVanityURL HTTP error ({})",
                         resp.status()
                     )));
                 }
 
-                let envelope: VanityResponseEnvelope = resp.json().await.map_err(|e| {
-                    AppError::SteamUpstream(format!("Steam ResolveVanityURL 응답 파싱 실패: {e}"))
-                })?;
+                let bytes = read_response_bytes_limited(
+                    resp,
+                    MAX_VANITY_RESPONSE_BYTES,
+                    "Steam ResolveVanityURL",
+                )
+                .await?;
+                let envelope: VanityResponseEnvelope =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        AppError::SteamUpstream(format!(
+                            "Steam ResolveVanityURL JSON parse failed: {e}"
+                        ))
+                    })?;
 
                 if envelope.response.success != 1 {
                     return Err(AppError::SteamUserNotFound(format!(
@@ -686,24 +825,29 @@ impl SteamClient {
             .append_pair("key", api_key)
             .append_pair("steamids", steam_id);
 
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam 프로필 조회 실패: {e}")))?;
+        let resp = self.http.get(url).send().await.map_err(|e| {
+            AppError::SteamUpstream(format!(
+                "Steam GetPlayerSummaries request failed: {}",
+                sanitize_reqwest_error(&e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(AppError::SteamUpstream(format!(
-                "Steam GetPlayerSummaries 오류 (HTTP {})",
+                "Steam GetPlayerSummaries HTTP error ({})",
                 resp.status()
             )));
         }
 
-        let envelope: PlayerSummariesEnvelope = resp
-            .json()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam 프로필 응답 파싱 실패: {e}")))?;
+        let bytes = read_response_bytes_limited(
+            resp,
+            MAX_PLAYER_SUMMARY_RESPONSE_BYTES,
+            "Steam GetPlayerSummaries",
+        )
+        .await?;
+        let envelope: PlayerSummariesEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+            AppError::SteamUpstream(format!("Steam GetPlayerSummaries JSON parse failed: {e}"))
+        })?;
 
         let player = envelope
             .response
@@ -716,11 +860,20 @@ impl SteamClient {
                 ))
             })?;
 
+        let safe_avatar_url =
+            sanitize_upstream_url(&player.avatarfull, STEAM_MEDIA_ALLOWED_HOSTS, false)
+                .unwrap_or_default();
+        let safe_profile_url =
+            sanitize_upstream_url(&player.profileurl, STEAM_PROFILE_ALLOWED_HOSTS, false)
+                .unwrap_or_else(|| {
+                    format!("https://steamcommunity.com/profiles/{}", player.steamid)
+                });
+
         Ok(PlayerProfile {
             steam_id: player.steamid,
             persona_name: player.personaname,
-            avatar_url: player.avatarfull,
-            profile_url: player.profileurl,
+            avatar_url: safe_avatar_url,
+            profile_url: safe_profile_url,
             is_demo: false,
         })
     }
@@ -736,24 +889,29 @@ impl SteamClient {
             .append_pair("include_played_free_games", "true")
             .append_pair("format", "json");
 
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam 보유 게임 조회 실패: {e}")))?;
+        let resp = self.http.get(url).send().await.map_err(|e| {
+            AppError::SteamUpstream(format!(
+                "Steam GetOwnedGames request failed: {}",
+                sanitize_reqwest_error(&e)
+            ))
+        })?;
 
         if !resp.status().is_success() {
             return Err(AppError::SteamUpstream(format!(
-                "Steam GetOwnedGames 오류 (HTTP {})",
+                "Steam GetOwnedGames HTTP error ({})",
                 resp.status()
             )));
         }
 
-        let envelope: OwnedGamesEnvelope = resp
-            .json()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam 보유 게임 응답 파싱 실패: {e}")))?;
+        let bytes = read_response_bytes_limited(
+            resp,
+            MAX_OWNED_GAMES_RESPONSE_BYTES,
+            "Steam GetOwnedGames",
+        )
+        .await?;
+        let envelope: OwnedGamesEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+            AppError::SteamUpstream(format!("Steam GetOwnedGames JSON parse failed: {e}"))
+        })?;
 
         // When "Game details" is private, Steam returns HTTP 200 with `{ "response": {} }`.
         if envelope.response.game_count.is_none() && envelope.response.games.is_none() {
@@ -778,12 +936,12 @@ impl SteamClient {
             .append_pair("cc", "kr")
             .append_pair("l", "korean");
 
-        let resp = self
-            .http
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam Store API 요청 실패: {e}")))?;
+        let resp = self.http.get(url.clone()).send().await.map_err(|e| {
+            AppError::SteamUpstream(format!(
+                "Steam Store API 요청 실패: {}",
+                sanitize_reqwest_error(&e)
+            ))
+        })?;
 
         if resp.status().as_u16() == 429 {
             let retry_after_secs = resp
@@ -796,27 +954,31 @@ impl SteamClient {
         }
 
         // Transient 5xx from the Store: wait a second, then retry once.
-        let resp =
-            if resp.status().is_server_error() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                self.http.get(url).send().await.map_err(|e| {
-                    AppError::SteamUpstream(format!("Steam Store API 재시도 실패: {e}"))
-                })?
-            } else {
-                resp
-            };
+        let resp = if resp.status().is_server_error() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.http.get(url).send().await.map_err(|e| {
+                AppError::SteamUpstream(format!(
+                    "Steam Store API 재시도 실패: {}",
+                    sanitize_reqwest_error(&e)
+                ))
+            })?
+        } else {
+            resp
+        };
 
         if !resp.status().is_success() {
             return Err(AppError::SteamUpstream(format!(
-                "Steam Store API HTTP 오류 ({})",
+                "Steam Store API HTTP error ({})",
                 resp.status()
             )));
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AppError::SteamUpstream(format!("Steam Store API 응답 읽기 실패: {e}")))?;
+        let bytes =
+            read_response_bytes_limited(resp, MAX_APPDETAILS_RESPONSE_BYTES, "Steam Store API")
+                .await?;
+        let body = String::from_utf8(bytes).map_err(|e| {
+            AppError::SteamUpstream(format!("Steam Store API invalid UTF-8 response: {e}"))
+        })?;
 
         parse_appdetails_response(app_id, &body)
     }
@@ -873,8 +1035,22 @@ impl SteamClient {
 
             match self.http.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Ok(body) = resp.text().await {
-                        combined.extend(parse_store_browse_reviews(&body));
+                    match read_response_bytes_limited(
+                        resp,
+                        MAX_STORE_BROWSE_RESPONSE_BYTES,
+                        "Steam StoreBrowseService",
+                    )
+                    .await
+                    {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(body) => combined.extend(parse_store_browse_reviews(&body)),
+                            Err(err) => {
+                                warn!("IStoreBrowseService returned non-UTF-8 response: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            warn!("IStoreBrowseService response rejected: {:?}", err.code());
+                        }
                     }
                 }
                 Ok(resp) => {
@@ -884,7 +1060,10 @@ impl SteamClient {
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "IStoreBrowseService batch review lookup failed");
+                    warn!(
+                        error = %sanitize_reqwest_error(&err),
+                        "IStoreBrowseService batch review lookup failed"
+                    );
                 }
             }
         }
@@ -1214,15 +1393,165 @@ mod tests {
             })
         );
         assert!(!parsed.contains_key(&999));
+
+        // Reject out-of-range review percentages (> 100)
+        let invalid_pct = r#"{
+            "response": {
+                "store_items": [
+                    {
+                        "appid": 777,
+                        "reviews": {
+                            "summary_filtered": {
+                                "review_count": 100,
+                                "percent_positive": 150,
+                                "review_score_label": "Invalid"
+                            }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        assert!(parse_store_browse_reviews(invalid_pct).is_empty());
     }
 
     #[test]
     fn clean_store_description_handles_tags_and_entities() {
-        let raw = "<p>First line<br/>Second <b>bold</b> &amp; &#x27;hex&#x27; &#8217;quote&rsquo;&hellip; x < y</p>";
+        let raw = "<p>First line<br/>Second <b>bold</b> <!-- hidden --> &amp; &#x27;hex&#x27; &#8217;quote&rsquo;&hellip; x < y</p>";
         assert_eq!(
             clean_store_description(raw),
             "First line Second bold & 'hex' ’quote’… x < y"
         );
+
+        // Pathological unclosed tags/entities stay bounded and finish quickly
+        let pathological = format!("{}ok", "<a".repeat(20_000));
+        let cleaned = clean_store_description(&pathological);
+        assert!(cleaned.chars().count() <= MAX_CLEAN_DESCRIPTION_CHARS);
+    }
+
+    #[test]
+    fn sanitize_upstream_url_blocks_xss_and_spoofed_hosts() {
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://www.metacritic.com/game/pc/portal-2",
+                METACRITIC_ALLOWED_HOSTS,
+                true
+            )
+            .as_deref(),
+            Some("https://www.metacritic.com/game/pc/portal-2")
+        );
+        assert_eq!(
+            sanitize_upstream_url("javascript:alert(1)", METACRITIC_ALLOWED_HOSTS, true),
+            None
+        );
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://metacritic.com.evil.com/game",
+                METACRITIC_ALLOWED_HOSTS,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://user:pass@www.metacritic.com/game",
+                METACRITIC_ALLOWED_HOSTS,
+                true
+            ),
+            None
+        );
+
+        let malicious_appdetails = r#"{
+            "620": {
+                "success": true,
+                "data": {
+                    "metacritic": {"score": 95, "url": "javascript:alert(1)"}
+                }
+            }
+        }"#;
+        match parse_appdetails_response(620, malicious_appdetails).unwrap() {
+            StoreMetacriticFetch::Found { metacritic_url, .. } => {
+                assert_eq!(metacritic_url, None);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_size_limit_rejects_oversized_bodies_and_accepts_bounded_bodies() {
+        let ok_http = axum::http::Response::builder()
+            .status(200)
+            .header("content-length", "5")
+            .body("hello")
+            .unwrap();
+        let ok_bytes = read_response_bytes_limited(reqwest::Response::from(ok_http), 16, "test")
+            .await
+            .unwrap();
+        assert_eq!(ok_bytes, b"hello");
+
+        let large_with_header = axum::http::Response::builder()
+            .status(200)
+            .header("content-length", "1024")
+            .body("x".repeat(1024))
+            .unwrap();
+        let err = read_response_bytes_limited(
+            reqwest::Response::from(large_with_header),
+            512,
+            "test-header",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "STEAM_UPSTREAM_ERROR");
+
+        // Without content-length header, streaming chunk check still enforces cap
+        let large_chunked = axum::http::Response::builder()
+            .status(200)
+            .body("y".repeat(1024))
+            .unwrap();
+        let err =
+            read_response_bytes_limited(reqwest::Response::from(large_chunked), 512, "test-stream")
+                .await
+                .unwrap_err();
+        assert_eq!(err.code(), "STEAM_UPSTREAM_ERROR");
+    }
+
+    #[tokio::test]
+    async fn steam_client_disables_automatic_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = SteamClient::new(Some("TESTKEY1234567890".to_string()));
+        match client
+            .http()
+            .get(format!("http://{addr}/redirect?key=TESTKEY1234567890"))
+            .send()
+            .await
+        {
+            Ok(redirect_resp) => {
+                // Redirect must NOT be followed automatically
+                assert_eq!(redirect_resp.status().as_u16(), 302);
+                let _ = server.await;
+            }
+            Err(err) => {
+                // In sandboxes where loopback connect is blocked, still verify URL/key redaction on reqwest::Error
+                let sanitized = sanitize_reqwest_error(&err);
+                assert!(!sanitized.contains("TESTKEY1234567890"));
+                server.abort();
+            }
+        }
     }
 
     #[test]

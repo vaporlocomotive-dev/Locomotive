@@ -2,12 +2,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
-use tracing::error;
+use tracing::{error, warn};
 
 #[derive(Debug)]
 pub enum AppError {
     BadRequest(String),
     Unauthorized(String),
+    Forbidden(String),
+    TooManyRequests(String),
     SteamApiKeyMissing,
     PrivateProfile,
     SteamUserNotFound(String),
@@ -27,11 +29,97 @@ struct ErrorBody {
     message: String,
 }
 
+/// Redact sensitive query parameters such as `key=...` or `api_key=...` before logging.
+pub fn redact_sensitive_detail(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let matched_prefix = [
+            "api_key=",
+            "key=",
+            "steam_backlog_session=",
+            "session_secret=",
+        ]
+        .iter()
+        .find(|prefix| {
+            let len = prefix.len();
+            if i + len > bytes.len() {
+                return false;
+            }
+            let boundary_ok = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'?' | b'&' | b' ' | b';' | b',' | b'(' | b'"' | b'\''
+                );
+            boundary_ok && input[i..i + len].eq_ignore_ascii_case(prefix)
+        });
+
+        if let Some(prefix) = matched_prefix {
+            out.push_str(&input[i..i + prefix.len()]);
+            out.push_str("[REDACTED]");
+            i += prefix.len();
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b'>' | b';' | b','
+                )
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Produce a URL-free, key-redacted summary of a `reqwest::Error` safe for server logs.
+pub fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_redirect() {
+        "redirect_blocked"
+    } else if err.is_decode() {
+        "decode"
+    } else if err.is_body() {
+        "body"
+    } else if err.is_status() {
+        "http_status"
+    } else {
+        "request"
+    };
+
+    let status_part = err
+        .status()
+        .map(|s| format!(" status={}", s.as_u16()))
+        .unwrap_or_default();
+
+    let stripped = err.to_string();
+    let without_url = stripped
+        .split(" for url (")
+        .next()
+        .unwrap_or(stripped.as_str());
+    format!(
+        "{kind}{status_part}: {}",
+        redact_sensitive_detail(without_url)
+    )
+}
+
 impl AppError {
     pub fn code(&self) -> &'static str {
         match self {
             AppError::BadRequest(_) => "BAD_REQUEST",
             AppError::Unauthorized(_) => "UNAUTHORIZED",
+            AppError::Forbidden(_) => "FORBIDDEN",
+            AppError::TooManyRequests(_) => "TOO_MANY_REQUESTS",
             AppError::SteamApiKeyMissing => "STEAM_API_KEY_MISSING",
             AppError::PrivateProfile => "PRIVATE_PROFILE",
             AppError::SteamUserNotFound(_) => "STEAM_USER_NOT_FOUND",
@@ -45,6 +133,8 @@ impl AppError {
         match self {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::SteamApiKeyMissing => StatusCode::SERVICE_UNAVAILABLE,
             AppError::PrivateProfile => StatusCode::FORBIDDEN,
             AppError::SteamUserNotFound(_) | AppError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -57,9 +147,14 @@ impl AppError {
         match self {
             AppError::BadRequest(msg)
             | AppError::Unauthorized(msg)
+            | AppError::Forbidden(msg)
+            | AppError::TooManyRequests(msg)
             | AppError::SteamUserNotFound(msg)
-            | AppError::NotFound(msg)
-            | AppError::SteamUpstream(msg) => msg.clone(),
+            | AppError::NotFound(msg) => msg.clone(),
+            AppError::SteamUpstream(_) => {
+                "Steam 서비스와 통신하는 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+                    .to_string()
+            }
             AppError::Internal(_) => {
                 "서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.".to_string()
             }
@@ -75,8 +170,14 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let AppError::Internal(ref detail) = self {
-            error!(error = %detail, "Internal server error");
+        match &self {
+            AppError::Internal(detail) => {
+                error!(error = %redact_sensitive_detail(detail), "Internal server error");
+            }
+            AppError::SteamUpstream(detail) => {
+                warn!(error = %redact_sensitive_detail(detail), "Steam upstream error");
+            }
+            _ => {}
         }
         let status = self.status_code();
         let code = self.code();
@@ -88,5 +189,33 @@ impl IntoResponse for AppError {
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn redact_sensitive_detail_strips_steam_api_keys_and_cookies() {
+        let leaked = "error sending request for url (https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/?key=SECRET_KEY_1234567890ABCDEF&vanityurl=gabe)";
+        let redacted = redact_sensitive_detail(leaked);
+        assert!(!redacted.contains("SECRET_KEY_1234567890ABCDEF"));
+        assert!(redacted.contains("key=[REDACTED]&vanityurl=gabe"));
+    }
+
+    #[tokio::test]
+    async fn steam_upstream_error_never_leaks_internal_details_or_api_key_in_response() {
+        let err = AppError::SteamUpstream(
+            "failed GET https://api.steampowered.com/?key=TOPSECRETKEY12345".to_string(),
+        );
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("TOPSECRETKEY12345"));
+        assert!(!text.contains("api.steampowered.com"));
+        assert!(text.contains("STEAM_UPSTREAM_ERROR"));
     }
 }

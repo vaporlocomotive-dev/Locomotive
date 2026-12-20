@@ -15,6 +15,7 @@ pub const DISCOUNT_TTL_SECS: i64 = 86_400;
 pub const NO_SCORE_TTL_SECS: i64 = 7 * 86_400;
 pub const PLAYER_TTL_SECS: i64 = 3_600;
 pub const CURRENT_OVERVIEW_VERSION: i64 = 2;
+const MAX_OPENID_NONCE_ROWS: i64 = 4_096;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheDetailedStats {
@@ -72,7 +73,8 @@ impl Db {
     pub async fn connect(database_path: &str) -> Result<Self, AppError> {
         let is_memory = database_path == ":memory:";
         if !is_memory {
-            if let Some(parent) = Path::new(database_path).parent() {
+            let db_path = Path::new(database_path);
+            if let Some(parent) = db_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         AppError::Internal(format!(
@@ -81,6 +83,7 @@ impl Db {
                     })?;
                 }
             }
+            ensure_secure_db_file(db_path)?;
         }
 
         let connect_options = if is_memory {
@@ -104,6 +107,9 @@ impl Db {
 
         let db = Self { pool };
         db.init_schema().await?;
+        if !is_memory {
+            restrict_sqlite_file_permissions(Path::new(database_path));
+        }
         Ok(db)
     }
 
@@ -230,6 +236,18 @@ impl Db {
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(format!("player_cache 테이블 생성 실패: {e}")))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS openid_nonces (
+                nonce TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("openid_nonces 테이블 생성 실패: {e}")))?;
 
         Ok(())
     }
@@ -487,6 +505,74 @@ impl Db {
         Ok(())
     }
 
+    pub async fn has_openid_nonce(
+        &self,
+        response_marker: &str,
+        now: i64,
+    ) -> Result<bool, AppError> {
+        let row = sqlx::query(
+            r#"
+            SELECT 1 FROM openid_nonces
+            WHERE nonce = ?1 AND expires_at > ?2
+            LIMIT 1
+            "#,
+        )
+        .bind(response_marker)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("OpenID nonce 조회 실패: {e}")))?;
+
+        Ok(row.is_some())
+    }
+
+    /// Atomically record an OpenID nonce; returns `true` if newly recorded, `false` on replay.
+    pub async fn consume_openid_nonce(
+        &self,
+        response_marker: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool, AppError> {
+        sqlx::query("DELETE FROM openid_nonces WHERE expires_at <= ?1")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("만료된 OpenID nonce 정리 실패: {e}")))?;
+
+        let count_row = sqlx::query("SELECT COUNT(*) AS cnt FROM openid_nonces")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("OpenID nonce 개수 조회 실패: {e}")))?;
+        let count: i64 = count_row.get("cnt");
+        if count >= MAX_OPENID_NONCE_ROWS {
+            let to_delete = count - MAX_OPENID_NONCE_ROWS + 1;
+            sqlx::query(
+                r#"
+                DELETE FROM openid_nonces
+                WHERE nonce IN (
+                    SELECT nonce FROM openid_nonces
+                    ORDER BY expires_at ASC
+                    LIMIT ?1
+                )
+                "#,
+            )
+            .bind(to_delete)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("오래된 OpenID nonce 정리 실패: {e}")))?;
+        }
+
+        let res =
+            sqlx::query("INSERT OR IGNORE INTO openid_nonces (nonce, expires_at) VALUES (?1, ?2)")
+                .bind(response_marker)
+                .bind(expires_at)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("OpenID nonce 저장 실패: {e}")))?;
+
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn cache_stats(&self) -> Result<(i64, i64), AppError> {
         let row = sqlx::query(
             r#"
@@ -568,6 +654,55 @@ impl Db {
         })
     }
 }
+
+#[cfg(unix)]
+fn ensure_secure_db_file(path: &Path) -> Result<(), AppError> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if !path.exists() {
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "데이터베이스 파일을 생성할 수 없습니다: {e}"
+                )));
+            }
+        }
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_secure_db_file(_path: &Path) -> Result<(), AppError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_sqlite_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = path.as_os_str().to_string_lossy();
+    for candidate in [
+        path.to_path_buf(),
+        Path::new(&format!("{base}-wal")).to_path_buf(),
+        Path::new(&format!("{base}-shm")).to_path_buf(),
+    ] {
+        if candidate.exists() {
+            let _ = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_sqlite_file_permissions(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -804,6 +939,62 @@ mod tests {
                 .expect("expired player"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn openid_nonce_rejects_replay_and_expires() {
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let now = 1_750_000_000;
+        let response_marker = "2025-06-15T12:00:00Zabc123";
+
+        assert!(!db.has_openid_nonce(response_marker, now).await.unwrap());
+        assert!(db
+            .consume_openid_nonce(response_marker, now, now + 300)
+            .await
+            .unwrap());
+        assert!(db
+            .has_openid_nonce(response_marker, now + 10)
+            .await
+            .unwrap());
+        // Replay within window fails
+        assert!(!db
+            .consume_openid_nonce(response_marker, now + 10, now + 310)
+            .await
+            .unwrap());
+        // After expiry, marker is pruned and can no longer be matched as active
+        assert!(!db
+            .has_openid_nonce(response_marker, now + 301)
+            .await
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_sqlite_db_and_wal_use_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("locomotive-sec-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("cache.db");
+
+        let db = Db::connect(db_file.to_str().unwrap())
+            .await
+            .expect("connect file db");
+        let _ = db.cache_stats().await.unwrap();
+
+        let mode = std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        for suffix in ["-wal", "-shm"] {
+            let aux = Path::new(&format!("{}{}", db_file.to_string_lossy(), suffix)).to_path_buf();
+            if aux.exists() {
+                let aux_mode = std::fs::metadata(&aux).unwrap().permissions().mode() & 0o777;
+                assert_eq!(aux_mode, 0o600);
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

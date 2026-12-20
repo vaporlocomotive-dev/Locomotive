@@ -48,6 +48,7 @@ import {
   loadAccountPrefs,
   loadRecentProfiles,
   loadViewMode,
+  MAX_IMPORT_JSON_BYTES,
   parseImportedAccountPrefs,
   removeRecentProfile,
   saveAccountPrefs,
@@ -55,8 +56,10 @@ import {
   saveViewMode,
   type RecentProfile,
 } from './utils/storage';
+import { resolveAuthErrorMessage } from './utils/url';
 
 const PAGE_SIZE = 48;
+export const MAX_METACRITIC_JOB_APP_IDS = 2000;
 
 const DEFAULT_CRITERIA: BacklogCriteria = {
   max_playtime_mins: 60,
@@ -304,15 +307,16 @@ export function App() {
       stopActiveStream();
       if (appIds.length === 0) return;
 
+      const batchAppIds = appIds.slice(0, MAX_METACRITIC_JOB_APP_IDS);
       const myGen = streamGenRef.current;
       setIsStreaming(true);
       setStreamCompleted(0);
-      setStreamTotal(appIds.length);
+      setStreamTotal(batchAppIds.length);
       setStreamStatusMessage(null);
       setIsRateLimited(false);
 
       if (forceRefresh) {
-        const targetSet = new Set(appIds);
+        const targetSet = new Set(batchAppIds);
         setBacklog((prev) => {
           if (!prev) return prev;
           return {
@@ -327,7 +331,7 @@ export function App() {
       }
 
       try {
-        const job = await createMetacriticJob(appIds, forceRefresh);
+        const job = await createMetacriticJob(batchAppIds, forceRefresh);
         if (streamGenRef.current !== myGen) {
           return;
         }
@@ -518,8 +522,9 @@ export function App() {
         setConfig(cfg);
         setAuthenticated(me.authenticated);
 
-        if (authError) {
-          setErrorState({ code: 'AUTH_ERROR', message: authError });
+        const authErrorMessage = resolveAuthErrorMessage(authError);
+        if (authErrorMessage) {
+          setErrorState({ code: 'AUTH_ERROR', message: authErrorMessage });
         } else if (demoParam) {
           await loadBacklog({ demo: true, maxPlaytimeMins, dormantDays }, true);
         } else if (steamIdParam) {
@@ -793,7 +798,17 @@ export function App() {
   };
 
   const handleImportPrefsJson = async (file: File) => {
-    const raw = await file.text();
+    if (file.size > MAX_IMPORT_JSON_BYTES) {
+      setToast({ message: '보물함 JSON 백업 파일이 너무 큽니다. (최대 1 MiB)' });
+      return;
+    }
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch {
+      setToast({ message: '보물함 JSON 백업 파일을 읽을 수 없습니다.' });
+      return;
+    }
     const imported = parseImportedAccountPrefs(raw);
     if (!imported) {
       setToast({ message: '유효한 보물함 JSON 백업 파일이 아닙니다.' });
@@ -964,7 +979,7 @@ export function App() {
               onRefreshMetacritic={() =>
                 void startMetacriticStream(
                   backlog.games.map((g) => g.app_id),
-                  true,
+                  authenticated,
                 )
               }
               isRefreshing={isStreaming}
@@ -1078,7 +1093,7 @@ export function App() {
         }
         onToggleBookmark={toggleBookmark}
         onToggleHidden={toggleHidden}
-        onRefreshSingle={(appId) => void startMetacriticStream([appId], true)}
+        onRefreshSingle={(appId) => void startMetacriticStream([appId], authenticated)}
         onSelectGenre={setSelectedGenre}
       />
 

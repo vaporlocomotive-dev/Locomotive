@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Bookmark, Dices, ExternalLink, Info, Play, Sparkles, X } from 'lucide-react';
 import { formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogGame } from '../types';
+import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
 import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
@@ -236,22 +237,34 @@ export function TreasurePickerModal({
                   <Info className="h-3.5 w-3.5" />
                   상세
                 </button>
-                <a
-                  href={game.store_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:text-sky-300"
-                >
-                  상점
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-                <a
-                  href={game.launch_url}
-                  className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  실행
-                </a>
+                {(() => {
+                  const safeStoreUrl = sanitizeSteamStoreUrl(game.store_url);
+                  const safeLaunchUrl = sanitizeSteamLaunchUrl(game.launch_url);
+                  return (
+                    <>
+                      {safeStoreUrl && (
+                        <a
+                          href={safeStoreUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:text-sky-300"
+                        >
+                          상점
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      {safeLaunchUrl && (
+                        <a
+                          href={safeLaunchUrl}
+                          className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          실행
+                        </a>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>

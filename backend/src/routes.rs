@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, SET_COOKIE};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN, REFERER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,13 +15,14 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::auth::{
-    build_clear_cookie_header, build_set_cookie_header, build_steam_openid_login_url,
-    create_session_token, extract_session_steam_id, is_valid_steam_id64,
-    verify_steam_openid_callback,
+    build_clear_cookie_header, build_clear_openid_state_cookie_header,
+    build_openid_state_cookie_header, build_set_cookie_header, build_steam_openid_login_url,
+    create_session_token, extract_openid_state_cookie, extract_session_steam_id,
+    generate_openid_state, is_valid_steam_id64, verify_steam_openid_callback, OpenIdErrorCode,
 };
 use crate::config::AppConfig;
 use crate::db::{now_unix_secs, CachePurgeResult, Db};
@@ -72,6 +73,10 @@ pub struct BacklogQuery {
     pub dormant_days: Option<u32>,
 }
 
+const MAX_API_BODY_BYTES: usize = 64 * 1024;
+const MAX_INPUT_LEN: usize = 256;
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.steamstatic.com https://steamcdn-a.akamaihd.net data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 pub fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -90,10 +95,120 @@ pub fn api_router(state: AppState) -> Router {
             "/api/metacritic/jobs/{job_id}/events",
             get(stream_metacritic_job),
         )
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
 }
 
-async fn security_headers_middleware(request: Request<axum::body::Body>, next: Next) -> Response {
+fn build_allowed_origins(config: &AppConfig) -> Vec<String> {
+    let mut allowed = Vec::new();
+    if let Some(origin) = config.public_origin() {
+        allowed.push(origin);
+    }
+    if config.is_local_dev() {
+        for dev_origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ] {
+            if !allowed.iter().any(|o| o == dev_origin) {
+                allowed.push(dev_origin.to_string());
+            }
+        }
+    }
+    allowed
+}
+
+fn extract_origin_from_referer(referer: &str) -> Option<String> {
+    let parsed = Url::parse(referer).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn is_forbidden_form_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+    )
+}
+
+async fn csrf_protection_middleware(
+    State(allowed_origins): State<Arc<Vec<String>>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let method = request.method();
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let headers = request.headers();
+
+        if let Some(sec_fetch_site) = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            if sec_fetch_site.eq_ignore_ascii_case("cross-site") {
+                return AppError::Forbidden(
+                    "교차 출처(Cross-Site) 상태 변경 요청이 차단되었습니다.".to_string(),
+                )
+                .into_response();
+            }
+        }
+
+        if let Some(origin_val) = headers.get(ORIGIN) {
+            let valid = origin_val
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == origin));
+            if !valid {
+                return AppError::Forbidden("허용되지 않은 Origin 요청입니다.".to_string())
+                    .into_response();
+            }
+        } else if let Some(referer_val) = headers.get(REFERER) {
+            let valid = referer_val
+                .to_str()
+                .ok()
+                .and_then(extract_origin_from_referer)
+                .is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == &origin));
+            if !valid {
+                return AppError::Forbidden("허용되지 않은 Referer 요청입니다.".to_string())
+                    .into_response();
+            }
+        }
+
+        if let Some(content_type) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            if is_forbidden_form_content_type(content_type) {
+                return AppError::Forbidden("지원하지 않는 Content-Type 요청입니다.".to_string())
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+async fn security_headers_middleware(
+    State(is_https): State<bool>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let is_api_path = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -108,25 +223,30 @@ async fn security_headers_middleware(request: Request<axum::body::Body>, next: N
         HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("DENY"),
     );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    if is_api_path && !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if is_https {
+        headers.insert(
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     response
 }
 
 pub fn build_app(state: AppState) -> Router {
     let config = Arc::clone(&state.config);
-    let mut allowed_origins = vec![
-        "http://localhost:5173".to_string(),
-        "http://127.0.0.1:5173".to_string(),
-        "http://localhost:3001".to_string(),
-        "http://127.0.0.1:3001".to_string(),
-    ];
-    let public_origin = Url::parse(&config.public_url)
-        .ok()
-        .map(|url| url.origin().ascii_serialization())
-        .filter(|origin| origin != "null")
-        .unwrap_or_else(|| config.public_url.clone());
-    if !allowed_origins.contains(&public_origin) {
-        allowed_origins.push(public_origin);
-    }
+    let is_https = config.is_https();
+    let allowed_origins = Arc::new(build_allowed_origins(&config));
     let origin_headers: Vec<HeaderValue> = allowed_origins
         .iter()
         .filter_map(|origin| HeaderValue::from_str(origin).ok())
@@ -139,9 +259,11 @@ pub fn build_app(state: AppState) -> Router {
         .allow_credentials(true);
 
     let mut app = api_router(state)
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&allowed_origins),
+            csrf_protection_middleware,
+        ))
+        .layer(cors);
 
     let dist_index = config.frontend_dist_dir.join("index.html");
     if dist_index.exists() {
@@ -154,7 +276,11 @@ pub fn build_app(state: AppState) -> Router {
         app = app.fallback_service(static_service);
     }
 
-    app
+    app.layer(middleware::from_fn_with_state(
+        is_https,
+        security_headers_middleware,
+    ))
+    .layer(TraceLayer::new_for_http())
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
@@ -174,6 +300,28 @@ async fn get_config(State(state): State<AppState>) -> Json<ConfigResponse> {
         demo_available: true,
         public_url: state.config.public_url.clone(),
     })
+}
+
+async fn steam_login(State(state): State<AppState>) -> Result<Response, AppError> {
+    let openid_state = generate_openid_state();
+    let login_url = build_steam_openid_login_url(&state.config.public_url, &openid_state)?;
+    let state_cookie = build_openid_state_cookie_header(
+        &openid_state,
+        &state.config.public_url,
+        state.config.is_https(),
+    );
+    let mut response = Redirect::temporary(&login_url).into_response();
+    if let Ok(val) = HeaderValue::from_str(&state_cookie) {
+        response.headers_mut().append(SET_COOKIE, val);
+    }
+    Ok(response)
+}
+
+fn attach_clear_openid_state_cookie(response: &mut Response, public_url: &str, is_https: bool) {
+    let clear_state = build_clear_openid_state_cookie_header(public_url, is_https);
+    if let Ok(val) = HeaderValue::from_str(&clear_state) {
+        response.headers_mut().append(SET_COOKIE, val);
+    }
 }
 
 async fn get_cache_stats(State(state): State<AppState>) -> Result<Response, AppError> {
@@ -210,21 +358,49 @@ async fn purge_expired_cache(
     Ok(Json(state.db.purge_expired(now_unix_secs()).await?))
 }
 
-async fn steam_login(State(state): State<AppState>) -> Result<Redirect, AppError> {
-    let login_url = build_steam_openid_login_url(&state.config.public_url)?;
-    Ok(Redirect::temporary(&login_url))
-}
-
 async fn steam_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let base_redirect = state.config.public_url.trim_end_matches('/').to_string();
+    let is_https = state.config.is_https();
 
-    match verify_steam_openid_callback(state.steam.http(), &state.config.public_url, &params).await
+    if params.get("openid.mode").map(String::as_str) == Some("cancel") {
+        let target = redirect_with_query(
+            &base_redirect,
+            "auth_error",
+            OpenIdErrorCode::Cancelled.as_query_value(),
+        );
+        let mut response = Redirect::temporary(&target).into_response();
+        attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
+        return response;
+    }
+
+    let Some(expected_state) = extract_openid_state_cookie(&headers) else {
+        warn!("Steam OpenID callback rejected: missing or invalid state cookie");
+        let target = redirect_with_query(
+            &base_redirect,
+            "auth_error",
+            OpenIdErrorCode::InvalidState.as_query_value(),
+        );
+        let mut response = Redirect::temporary(&target).into_response();
+        attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
+        return response;
+    };
+
+    let now = now_unix_secs();
+    match verify_steam_openid_callback(
+        state.steam.http(),
+        &state.db,
+        &state.config.public_url,
+        &expected_state,
+        &params,
+        now,
+    )
+    .await
     {
         Ok(steam_id) => {
-            let now = now_unix_secs();
             if state.steam.has_api_key() {
                 if let Ok(player) = state.steam.get_player_summary(&steam_id).await {
                     let _ = state.db.upsert_player(&player, now).await;
@@ -233,22 +409,32 @@ async fn steam_callback(
 
             let Ok(token) = create_session_token(&steam_id, &state.config.session_secret, now)
             else {
-                let target =
-                    redirect_with_query(&base_redirect, "auth_error", "세션 생성에 실패했습니다.");
-                return Redirect::temporary(&target).into_response();
+                let target = redirect_with_query(&base_redirect, "auth_error", "session_failed");
+                let mut response = Redirect::temporary(&target).into_response();
+                attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
+                return response;
             };
 
-            let cookie = build_set_cookie_header(&token, state.config.is_https());
+            let cookie = build_set_cookie_header(&token, is_https, &state.config.cookie_path());
             let target = redirect_with_query(&base_redirect, "connected", "1");
             let mut response = Redirect::temporary(&target).into_response();
+            attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
             if let Ok(val) = HeaderValue::from_str(&cookie) {
                 response.headers_mut().append(SET_COOKIE, val);
             }
             response
         }
         Err(err) => {
-            let target = redirect_with_query(&base_redirect, "auth_error", &err.message());
-            Redirect::temporary(&target).into_response()
+            warn!(
+                code = err.code.as_query_value(),
+                detail = %err.detail,
+                "Steam OpenID callback verification failed"
+            );
+            let target =
+                redirect_with_query(&base_redirect, "auth_error", err.code.as_query_value());
+            let mut response = Redirect::temporary(&target).into_response();
+            attach_clear_openid_state_cookie(&mut response, &state.config.public_url, is_https);
+            response
         }
     }
 }
@@ -310,7 +496,7 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response 
 }
 
 async fn auth_logout(State(state): State<AppState>) -> Response {
-    let clear = build_clear_cookie_header(state.config.is_https());
+    let clear = build_clear_cookie_header(state.config.is_https(), &state.config.cookie_path());
     let mut response = Json(LogoutResponse { ok: true }).into_response();
     if let Ok(val) = HeaderValue::from_str(&clear) {
         response.headers_mut().append(SET_COOKIE, val);
@@ -325,6 +511,11 @@ async fn resolve_steam(
     State(state): State<AppState>,
     Json(req): Json<ResolveSteamRequest>,
 ) -> Result<Json<ResolveSteamResponse>, AppError> {
+    if req.input.len() > MAX_INPUT_LEN {
+        return Err(AppError::BadRequest(
+            "Steam 프로필 입력 길이가 너무 깁니다.".to_string(),
+        ));
+    }
     let steam_id = state.steam.resolve_steam_id(&req.input).await?;
     let player = load_player_profile(&state, &steam_id, now_unix_secs()).await?;
     Ok(Json(ResolveSteamResponse { steam_id, player }))
@@ -338,6 +529,27 @@ async fn get_backlog(
     let now = now_unix_secs();
     let use_demo = query.demo.unwrap_or(false);
     let refresh_cache = query.refresh_cache.unwrap_or(false);
+    let session_steam_id = extract_session_steam_id(&headers, &state.config.session_secret, now);
+
+    if refresh_cache && session_steam_id.is_none() {
+        return Err(AppError::Unauthorized(
+            "캐시 강제 새로고침은 Steam 로그인 후 사용할 수 있습니다.".to_string(),
+        ));
+    }
+
+    if query
+        .steam_id
+        .as_deref()
+        .is_some_and(|s| s.len() > MAX_INPUT_LEN)
+        || query
+            .input
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_INPUT_LEN)
+    {
+        return Err(AppError::BadRequest(
+            "Steam 프로필 입력 길이가 너무 깁니다.".to_string(),
+        ));
+    }
 
     let (player, owned) = if use_demo {
         (demo_player_profile(), demo_owned_games(now))
@@ -361,14 +573,12 @@ async fn get_backlog(
         {
             state.steam.resolve_steam_id(input_raw).await?
         } else {
-            extract_session_steam_id(&headers, &state.config.session_secret, now).ok_or_else(
-                || {
-                    AppError::Unauthorized(
-                        "Steam 계정을 먼저 연결하거나 프로필 URL / SteamID를 입력해 주세요."
-                            .to_string(),
-                    )
-                },
-            )?
+            session_steam_id.ok_or_else(|| {
+                AppError::Unauthorized(
+                    "Steam 계정을 먼저 연결하거나 프로필 URL / SteamID를 입력해 주세요."
+                        .to_string(),
+                )
+            })?
         };
 
         let (player, owned) = tokio::try_join!(
@@ -486,15 +696,22 @@ async fn get_backlog(
 
 async fn create_metacritic_job(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<CreateJobResponse>), AppError> {
-    if req.app_ids.is_empty() {
-        return Err(AppError::BadRequest(
-            "조회할 게임의 app_ids 목록이 비어 있습니다.".to_string(),
+    let now = now_unix_secs();
+    let session_steam_id = extract_session_steam_id(&headers, &state.config.session_secret, now);
+
+    if req.force_refresh && session_steam_id.is_none() {
+        return Err(AppError::Unauthorized(
+            "캐시 강제 새로고침은 Steam 로그인 후 사용할 수 있습니다.".to_string(),
         ));
     }
 
-    let (job_id, total) = state.jobs.create_job(req.app_ids, req.force_refresh).await;
+    let (job_id, total) = state
+        .jobs
+        .create_job(req.app_ids, req.force_refresh, session_steam_id)
+        .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -504,16 +721,20 @@ async fn create_metacritic_job(
 
 async fn stream_metacritic_job(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Response, AppError> {
-    let job = state.jobs.get_job(&job_id).await.ok_or_else(|| {
-        AppError::NotFound("메타크리틱 조회 작업을 찾을 수 없거나 만료되었습니다.".to_string())
-    })?;
+    let now = now_unix_secs();
+    let session_steam_id = extract_session_steam_id(&headers, &state.config.session_secret, now);
+    let (job, sse_permit) = state
+        .jobs
+        .claim_job_for_stream(&job_id, session_steam_id.as_deref())
+        .await?;
 
     let stream: ReceiverStream<Result<Event, Infallible>> =
         state
             .jobs
-            .stream_job(job, state.db.clone(), state.steam.clone());
+            .stream_job(job, sse_permit, state.db.clone(), state.steam.clone());
 
     let sse = Sse::new(stream).keep_alive(KeepAlive::default());
     let mut response = sse.into_response();
@@ -531,10 +752,13 @@ async fn stream_metacritic_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
 
     use axum::body::Body;
-    use axum::http::header::{COOKIE, LOCATION, SET_COOKIE};
+    use axum::http::header::{
+        ACCESS_CONTROL_ALLOW_ORIGIN, COOKIE, LOCATION, ORIGIN, REFERER, SET_COOKIE,
+    };
     use axum::http::Request;
     use http_body_util::BodyExt;
     use serde_json::Value;
@@ -543,12 +767,19 @@ mod tests {
     use crate::db::{CachedMetacritic, CURRENT_OVERVIEW_VERSION, OK_TTL_SECS, PLAYER_TTL_SECS};
     use crate::models::{Platforms, PlayerProfile};
 
-    async fn test_app_state(steam_api_key: Option<&str>) -> AppState {
+    const INTEGRATION_TEST_SECRET: &str = "b3e7f19a4c6d2085e1f4a9c3b7d2e6089a4c1f7e5b3d8a2c";
+
+    async fn test_app_state_with_public_url(
+        steam_api_key: Option<&str>,
+        public_url: &str,
+    ) -> AppState {
         let config = Arc::new(AppConfig {
+            app_env: None,
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 3001,
-            public_url: "http://localhost:5173".to_string(),
+            public_url: public_url.to_string(),
             steam_api_key: steam_api_key.map(str::to_string),
-            session_secret: "integration-test-session-secret".to_string(),
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
             database_path: ":memory:".to_string(),
             frontend_dist_dir: PathBuf::from("./nonexistent-dist-dir"),
         });
@@ -561,6 +792,10 @@ mod tests {
             steam,
             jobs,
         }
+    }
+
+    async fn test_app_state(steam_api_key: Option<&str>) -> AppState {
+        test_app_state_with_public_url(steam_api_key, "http://localhost:5173").await
     }
 
     async fn response_json(resp: Response) -> Value {
@@ -933,6 +1168,277 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn security_headers_csp_hsts_cache_control_and_prod_cors() {
+        let state = test_app_state_with_public_url(None, "https://backlog.example.com").await;
+        let app = build_app(state);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(ORIGIN, "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("content-security-policy").is_some());
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("permissions-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("strict-transport-security")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000; includeSubDomains")
+        );
+        // Production HTTPS origin must NOT allow localhost dev origin in CORS
+        assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let prod_origin_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(ORIGIN, "https://backlog.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prod_origin_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://backlog.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn openid_login_sets_state_cookie_and_callback_blocks_login_csrf() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        let login_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/steam/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let loc = login_resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(loc.contains("state%3D"));
+        let set_cookie = login_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.starts_with("steam_openid_state="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+
+        // Callback without state cookie is rejected as invalid_state and clears state cookie
+        let csrf_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(
+                        "/api/auth/steam/callback?openid.mode=id_res&state=attackerstate1234567890",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        let csrf_loc = csrf_resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csrf_loc.contains("auth_error=invalid_state"));
+        let clear_cookie = csrf_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(clear_cookie.contains("steam_openid_state="));
+        assert!(clear_cookie.contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn csrf_protection_blocks_cross_site_and_form_posts() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        // Cross-site Origin blocked on logout
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Cross-site Referer blocked
+        let bad_referer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(REFERER, "https://evil.example/attack.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_referer.status(), StatusCode::FORBIDDEN);
+
+        // Sec-Fetch-Site: cross-site blocked
+        let cross_site = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        // HTML form submission Content-Type blocked
+        let form_post = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("a=b"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(form_post.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_force_refresh_and_oversized_body_are_blocked() {
+        let state = test_app_state(None).await;
+        let secret = state.config.session_secret.clone();
+        let app = build_app(state);
+
+        // Unauthenticated refresh_cache on /api/backlog -> 401
+        let unauth_refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backlog?demo=true&refresh_cache=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_refresh.status(), StatusCode::UNAUTHORIZED);
+
+        // Unauthenticated force_refresh on /api/metacritic/jobs -> 401
+        let unauth_force = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/metacritic/jobs")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"app_ids":[620],"force_refresh":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_force.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated force_refresh -> 201 and job is single-use
+        let token = create_session_token("76561198012345678", &secret, now_unix_secs()).unwrap();
+        let auth_force = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/metacritic/jobs")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(COOKIE, format!("steam_backlog_session={token}"))
+                    .body(Body::from(r#"{"app_ids":[620],"force_refresh":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_force.status(), StatusCode::CREATED);
+        let job_id = response_json(auth_force).await["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Another user (unauthenticated) cannot access authenticated owner's job -> 403
+        let forbidden_sse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/metacritic/jobs/{job_id}/events"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_sse.status(), StatusCode::FORBIDDEN);
+
+        // Oversized JSON body (> 64 KiB) rejected with 413 before parsing
+        let giant_body = format!(r#"{{"app_ids":[{}]}}"#, "1,".repeat(40_000));
+        let too_large = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/metacritic/jobs")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(giant_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    #[tokio::test]
     async fn cache_stats_and_purge_expired_routes() {
         let state = test_app_state(None).await;
         let now = now_unix_secs();
@@ -1261,20 +1767,23 @@ mod tests {
     #[tokio::test]
     async fn subpath_public_url_uses_origin_for_cors_and_keeps_subpath_for_openid() {
         let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 3001,
             public_url: "https://vaporlocomotive.dev/treasure-hunter".to_string(),
             steam_api_key: None,
-            session_secret: "integration-test-session-secret".to_string(),
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
             database_path: ":memory:".to_string(),
             frontend_dist_dir: PathBuf::from("./nonexistent-dist-dir"),
         });
         let db = Db::connect(":memory:").await.expect("in-memory db");
-        let app = build_app(AppState {
-            config: Arc::clone(&config),
-            db,
+        let state = AppState {
             steam: SteamClient::new(None),
             jobs: MetacriticJobManager::new(),
-        });
+            config,
+            db,
+        };
+        let app = build_app(state);
 
         let cors_resp = app
             .clone()
@@ -1296,6 +1805,45 @@ mod tests {
             Some("https://vaporlocomotive.dev")
         );
 
+        let localhost_cors_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://localhost:5173")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(localhost_cors_resp.status(), StatusCode::OK);
+        assert_eq!(
+            localhost_cors_resp
+                .headers()
+                .get("access-control-allow-origin"),
+            None
+        );
+
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        let logout_cookie = logout_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(logout_cookie.contains("Path=/treasure-hunter;"));
+        assert!(logout_cookie.contains("; Secure"));
+
         let login_resp = app
             .oneshot(
                 Request::builder()
@@ -1315,5 +1863,122 @@ mod tests {
             "openid.return_to=https%3A%2F%2Fvaporlocomotive.dev%2Ftreasure-hunter%2Fapi%2Fauth%2Fsteam%2Fcallback"
         ));
         assert!(location.contains("openid.realm=https%3A%2F%2Fvaporlocomotive.dev%2F&"));
+        let set_cookie = login_resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(set_cookie.contains("Path=/treasure-hunter/api/auth/steam/callback"));
+        assert!(set_cookie.contains("Secure"));
+    }
+
+    #[tokio::test]
+    async fn local_dev_cors_allows_localhost_origins() {
+        let state = test_app_state(None).await;
+        let app = build_app(state);
+
+        for origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_fallback_serves_index_with_security_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "locomotive-static-headers-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dist dir");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><body>Locomotive SPA</body></html>",
+        )
+        .expect("write dummy index.html");
+
+        let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3001,
+            public_url: "https://vaporlocomotive.dev".to_string(),
+            steam_api_key: None,
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
+            database_path: ":memory:".to_string(),
+            frontend_dist_dir: dir.clone(),
+        });
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let app = build_app(AppState {
+            config,
+            db,
+            steam: SteamClient::new(None),
+            jobs: MetacriticJobManager::new(),
+        });
+
+        let resp = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = response_text(resp).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Locomotive SPA"));
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("https://*.steamstatic.com"));
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        assert_eq!(
+            headers
+                .get("permissions-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        assert_eq!(
+            headers
+                .get("strict-transport-security")
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000; includeSubDomains")
+        );
+        assert!(headers.get(CACHE_CONTROL).is_none());
     }
 }

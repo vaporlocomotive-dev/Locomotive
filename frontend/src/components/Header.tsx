@@ -1,6 +1,7 @@
 import { ExternalLink, Gem, LogOut, RefreshCw, Sparkles } from 'lucide-react';
 import { formatPlaytime } from '../format';
 import type { BacklogCriteria, PlayerProfile } from '../types';
+import { sanitizeSteamImageUrl, sanitizeSteamProfileUrl } from '../utils/url';
 
 interface HeaderProps {
   player: PlayerProfile | null;
@@ -49,12 +50,15 @@ export function Header({
           </div>
         </div>
 
-        {player && (
+        {player && (() => {
+          const safeAvatarUrl = sanitizeSteamImageUrl(player.avatar_url);
+          const safeProfileUrl = sanitizeSteamProfileUrl(player.profile_url);
+          return (
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="flex items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-900/90 px-2.5 py-1.5">
-              {player.avatar_url ? (
+              {safeAvatarUrl ? (
                 <img
-                  src={player.avatar_url}
+                  src={safeAvatarUrl}
                   alt={player.persona_name}
                   className="h-7 w-7 rounded-lg object-cover ring-1 ring-slate-700"
                 />
@@ -76,9 +80,9 @@ export function Header({
                     </span>
                   )}
                 </div>
-                {!player.is_demo && (
+                {!player.is_demo && safeProfileUrl && (
                   <a
-                    href={player.profile_url}
+                    href={safeProfileUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-sky-300"
@@ -111,7 +115,8 @@ export function Header({
               </button>
             )}
           </div>
-        )}
+          );
+        })()}
       </div>
     </header>
   );

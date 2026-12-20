@@ -4,6 +4,7 @@ services:
     ports:
       - "127.0.0.1:${PORT:-3001}:3001"
     environment:
+      BIND_ADDR: "0.0.0.0"
       PORT: "3001"
       PUBLIC_URL: "${PUBLIC_URL:-http://localhost:3001}"
       STEAM_API_KEY: "${STEAM_API_KEY:-}"

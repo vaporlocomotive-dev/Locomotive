@@ -1,4 +1,5 @@
 import type { ViewMode } from '../types.ts';
+import { sanitizeSteamImageUrl } from './url.ts';
 
 export interface AccountPrefs {
   bookmarks: number[];
@@ -68,24 +69,33 @@ export function loadRecentProfiles(): RecentProfile[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is RecentProfile =>
-        Boolean(item) &&
-        typeof item.steam_id === 'string' &&
-        typeof item.persona_name === 'string' &&
-        typeof item.avatar_url === 'string' &&
-        typeof item.is_demo === 'boolean' &&
-        typeof item.last_viewed_at === 'number',
-    );
+    return parsed
+      .filter(
+        (item): item is RecentProfile =>
+          Boolean(item) &&
+          typeof item.steam_id === 'string' &&
+          typeof item.persona_name === 'string' &&
+          typeof item.avatar_url === 'string' &&
+          typeof item.is_demo === 'boolean' &&
+          typeof item.last_viewed_at === 'number',
+      )
+      .map((item) => ({
+        ...item,
+        avatar_url: sanitizeSteamImageUrl(item.avatar_url) ?? '',
+      }));
   } catch {
     return [];
   }
 }
 
 export function saveRecentProfile(profile: Omit<RecentProfile, 'last_viewed_at'>): RecentProfile[] {
-  const current = loadRecentProfiles().filter((p) => p.steam_id !== profile.steam_id);
+  const sanitizedProfile = {
+    ...profile,
+    avatar_url: sanitizeSteamImageUrl(profile.avatar_url) ?? '',
+  };
+  const current = loadRecentProfiles().filter((p) => p.steam_id !== sanitizedProfile.steam_id);
   const next: RecentProfile[] = [
-    { ...profile, last_viewed_at: Date.now() },
+    { ...sanitizedProfile, last_viewed_at: Date.now() },
     ...current,
   ].slice(0, MAX_RECENT_PROFILES);
 
@@ -163,7 +173,11 @@ function sanitizeIdList(value: unknown): number[] | null {
   return result;
 }
 
+// Backup files are a few KiB at most; reject oversized input before parsing (DoS guard).
+export const MAX_IMPORT_JSON_BYTES = 1024 * 1024;
+
 export function parseImportedAccountPrefs(rawJson: string): AccountPrefs | null {
+  if (rawJson.length > MAX_IMPORT_JSON_BYTES) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
