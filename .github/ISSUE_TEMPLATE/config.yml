@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/vaporlocomotive-dev/Locomotive/security/advisories/new
+    about: 보안 취약점은 공개 Issue가 아닌 비공개 보안 권고(Private Vulnerability Reporting)로 제보해 주세요.

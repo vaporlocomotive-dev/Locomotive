@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use axum::http::header::COOKIE;
 use axum::http::HeaderMap;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use url::Url;
 use uuid::Uuid;
