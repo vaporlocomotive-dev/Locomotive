@@ -230,6 +230,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn internal_and_upstream_korean_errors_do_not_panic_in_into_response() {
+        let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let internal = AppError::Internal("메타크리틱 캐시 조회 실패: sqlite busy".to_string());
+        let resp = internal.into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let upstream =
+            AppError::SteamUpstream("Steam Store API 요청 실패: key=TOPSECRET999".to_string());
+        let resp = upstream.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
     async fn steam_upstream_and_internal_korean_errors_never_panic_or_leak_secrets() {
         let err = AppError::SteamUpstream(
             "Steam Store API 요청 실패: https://api.steampowered.com/?key=TOPSECRETKEY12345"

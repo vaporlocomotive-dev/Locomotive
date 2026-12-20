@@ -539,29 +539,6 @@ impl Db {
             .await
             .map_err(|e| AppError::Internal(format!("만료된 OpenID nonce 정리 실패: {e}")))?;
 
-        let count_row = sqlx::query("SELECT COUNT(*) AS cnt FROM openid_nonces")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("OpenID nonce 개수 조회 실패: {e}")))?;
-        let count: i64 = count_row.get("cnt");
-        if count >= MAX_OPENID_NONCE_ROWS {
-            let to_delete = count - MAX_OPENID_NONCE_ROWS + 1;
-            sqlx::query(
-                r#"
-                DELETE FROM openid_nonces
-                WHERE nonce IN (
-                    SELECT nonce FROM openid_nonces
-                    ORDER BY expires_at ASC
-                    LIMIT ?1
-                )
-                "#,
-            )
-            .bind(to_delete)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("오래된 OpenID nonce 정리 실패: {e}")))?;
-        }
-
         let res =
             sqlx::query("INSERT OR IGNORE INTO openid_nonces (nonce, expires_at) VALUES (?1, ?2)")
                 .bind(response_marker)
@@ -570,7 +547,36 @@ impl Db {
                 .await
                 .map_err(|e| AppError::Internal(format!("OpenID nonce 저장 실패: {e}")))?;
 
-        Ok(res.rows_affected() == 1)
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        let count_row = sqlx::query("SELECT COUNT(*) AS cnt FROM openid_nonces")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("OpenID nonce 개수 조회 실패: {e}")))?;
+        let count: i64 = count_row.get("cnt");
+        if count > MAX_OPENID_NONCE_ROWS {
+            let to_delete = count - MAX_OPENID_NONCE_ROWS;
+            sqlx::query(
+                r#"
+                DELETE FROM openid_nonces
+                WHERE nonce IN (
+                    SELECT nonce FROM openid_nonces
+                    WHERE nonce != ?2
+                    ORDER BY expires_at ASC
+                    LIMIT ?1
+                )
+                "#,
+            )
+            .bind(to_delete)
+            .bind(response_marker)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("오래된 OpenID nonce 정리 실패: {e}")))?;
+        }
+
+        Ok(true)
     }
 
     pub async fn cache_stats(&self) -> Result<(i64, i64), AppError> {
@@ -1161,5 +1167,53 @@ mod tests {
         assert_eq!(after.player_cached, 1);
         assert_eq!(after.oldest_fetched_at, Some(now - 60));
         assert_eq!(after.newest_fetched_at, Some(now - 30));
+    }
+
+    #[tokio::test]
+    async fn openid_nonce_rejects_replay_even_when_oldest_at_capacity() {
+        let db = Db::connect(":memory:").await.expect("connect in-memory db");
+        let now = 1_750_000_000i64;
+        let oldest_nonce = "2025-06-15T12:00:00Zoldest";
+
+        // Seed the oldest unexpired nonce and fill the table to MAX_OPENID_NONCE_ROWS.
+        assert!(db
+            .consume_openid_nonce(oldest_nonce, now, now + 100)
+            .await
+            .expect("consume oldest nonce"));
+
+        let mut tx = db.pool.begin().await.expect("begin tx");
+        for i in 1..MAX_OPENID_NONCE_ROWS {
+            sqlx::query("INSERT INTO openid_nonces (nonce, expires_at) VALUES (?1, ?2)")
+                .bind(format!("2025-06-15T12:01:00Zfill-{i}"))
+                .bind(now + 300)
+                .execute(&mut *tx)
+                .await
+                .expect("seed nonce");
+        }
+        tx.commit().await.expect("commit seeded nonces");
+
+        // Replaying the oldest unexpired nonce at full capacity must still be rejected.
+        let replayed = db
+            .consume_openid_nonce(oldest_nonce, now + 1, now + 301)
+            .await
+            .expect("replay check at capacity");
+        assert!(
+            !replayed,
+            "duplicate unexpired nonce at capacity must not be evicted and re-accepted"
+        );
+
+        // Inserting a genuinely new nonce at capacity succeeds and keeps table bounded.
+        let fresh = db
+            .consume_openid_nonce("2025-06-15T12:02:00Zbrandnew", now + 1, now + 302)
+            .await
+            .expect("consume fresh nonce at capacity");
+        assert!(fresh);
+
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS cnt FROM openid_nonces")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count nonces")
+            .get("cnt");
+        assert_eq!(count, MAX_OPENID_NONCE_ROWS);
     }
 }

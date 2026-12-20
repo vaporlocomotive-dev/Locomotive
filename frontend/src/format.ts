@@ -41,11 +41,11 @@ export function formatLastPlayed(
     return `${Math.floor(diffSecs / daySecs)}일 전`;
   }
   if (diffSecs < yearSecs) {
-    return `${Math.max(1, Math.floor(diffSecs / (30 * daySecs)))}개월 전`;
+    return `${Math.min(11, Math.max(1, Math.floor(diffSecs / (30 * daySecs))))}개월 전`;
   }
 
   const years = Math.floor(diffSecs / yearSecs);
-  const remMonths = Math.floor((diffSecs % yearSecs) / (30 * daySecs));
+  const remMonths = Math.min(11, Math.floor((diffSecs % yearSecs) / (30 * daySecs)));
   const date = new Date(lastPlayedAt * 1000);
   const yyyyMm = `${date.getFullYear()}.${String(date.getMonth() + 1).padStart(2, '0')}`;
 

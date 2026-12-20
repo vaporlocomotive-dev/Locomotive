@@ -163,13 +163,19 @@ pub fn parse_steam_input(raw: &str) -> Result<SteamIdentifier, AppError> {
         return Ok(SteamIdentifier::SteamId64(trimmed.to_string()));
     }
 
-    let looks_like_url = trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.contains("steamcommunity.com")
+    let raw_bytes = trimmed.as_bytes();
+    let has_http_scheme = raw_bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        || raw_bytes
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"));
+    let looks_like_url = has_http_scheme
+        || trimmed.to_ascii_lowercase().contains("steamcommunity.com")
         || trimmed.contains('/');
 
     if looks_like_url {
-        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let normalized = if has_http_scheme {
             trimmed.to_string()
         } else {
             format!("https://{trimmed}")
@@ -1159,6 +1165,16 @@ mod tests {
             parse_steam_input("https://steamcommunity.com/profiles/76561198012345678/")
                 .expect("profiles url"),
             SteamIdentifier::SteamId64("76561198012345678".to_string())
+        );
+        assert_eq!(
+            parse_steam_input("HTTPS://steamcommunity.com/profiles/76561198012345678/")
+                .expect("uppercase scheme profiles url"),
+            SteamIdentifier::SteamId64("76561198012345678".to_string())
+        );
+        assert_eq!(
+            parse_steam_input("HTTP://STEAMCOMMUNITY.COM/id/gabelogannewell")
+                .expect("uppercase scheme and host vanity url"),
+            SteamIdentifier::VanityName("gabelogannewell".to_string())
         );
         assert_eq!(
             parse_steam_input("steamcommunity.com/id/gabelogannewell").expect("id url no scheme"),
