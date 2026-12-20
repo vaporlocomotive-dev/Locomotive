@@ -2,12 +2,12 @@ services:
   app:
     build: .
     ports:
-      - "${PORT:-3001}:3001"
+      - "127.0.0.1:${PORT:-3001}:3001"
     environment:
       PORT: "3001"
       PUBLIC_URL: "${PUBLIC_URL:-http://localhost:3001}"
       STEAM_API_KEY: "${STEAM_API_KEY:-}"
-      SESSION_SECRET: "${SESSION_SECRET:-change-me-in-production}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
       DATABASE_PATH: "/data/cache.db"
       FRONTEND_DIST_DIR: "/app/frontend/dist"
       RUST_LOG: "${RUST_LOG:-info,steam_metacritic_backend=debug}"

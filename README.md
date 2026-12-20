@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/ci.yml/badge.svg)](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/ci.yml) [![CD](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/cd.yml/badge.svg)](https://github.com/vaporlocomotive-dev/Locomotive/actions/workflows/cd.yml)
 
+> **라이브 데모:** [https://vaporlocomotive.dev/treasure-hunter/](https://vaporlocomotive.dev/treasure-hunter/)
+
 Steam 계정을 연결해 **한 번도 플레이하지 않은 게임(0분)**, **1시간 이하(또는 사용자 지정 시간) 플레이한 게임**, 그리고 **1년 이상(또는 사용자 지정 기간) 플레이하지 않은 게임**을 모아보고, 각 게임의 **메타크리틱(Metacritic) 점수·Steam 유저 평가·한국어 장르·지원 OS·KRW 가격·게임 개요**를 조회해 우선순위를 정리할 수 있는 웹 애플리케이션입니다.
 
 ## 아키텍처 요약
@@ -33,7 +35,7 @@ Rust + Axum + Reqwest + SQLx (SQLite)        (backend/)
 ```bash
 cd backend
 cp .env.example .env
-# .env 파일에 STEAM_API_KEY 와 SESSION_SECRET 을 입력하세요.
+# .env 파일에 STEAM_API_KEY 를 입력하세요. (로컬 개발에서는 SESSION_SECRET 을 비워두면 시작 시 임시 시크릿이 자동 생성됩니다.)
 cargo run
 ```
 
@@ -60,7 +62,7 @@ npm run dev
 
 ```bash
 cp .env.example .env
-# .env 에 STEAM_API_KEY, SESSION_SECRET 입력 후:
+# .env 에 STEAM_API_KEY 입력 후 (로컬 테스트에서는 SESSION_SECRET 생략 가능):
 docker compose up --build -d
 ```
 
@@ -114,10 +116,40 @@ TUNNEL_TOKEN=your_cloudflare_tunnel_token
 1. **Self-hosted runner 등록**: 홈서버에 라벨 `[self-hosted, windows, X64, locomotive]`로 runner를 등록하고, Docker Desktop/WSL 소켓에 접근할 수 있도록 **Docker와 동일한 Windows 사용자 세션**에서 실행합니다.
 2. **GitHub 저장소 변수(Variables) 및 Environment**:
    - `DEPLOY_ENABLED=true`로 설정해야 `main` 브랜치 CI 성공 후 `deploy` 잡이 자동 실행됩니다.
-   - 기본 `docker-compose.prod.yml` 외에 WSL2·다중 서비스 Compose 스택을 쓰는 경우 `DEPLOY_WSL_DISTRO`, `DEPLOY_PROJECT`, `DEPLOY_COMPOSE_FILE`, `DEPLOY_ENV_FILE`, `DEPLOY_SERVICE`, `DEPLOY_IMAGE_VAR`, `DEPLOY_PROXY_CONTAINER`, `DEPLOY_INTERNAL_HEALTH_URL`, `DEPLOY_HEALTH_URL` 변수로 재정의할 수 있습니다. `DEPLOY_PROXY_CONTAINER` 지정 시 컨테이너 안에 `nginx`가 있으면 자동으로 reload하고, Caddy 등 Docker DNS를 동적 해석하는 프록시 컨테이너는 reload를 건너뜁니다.
+   - 기본 `docker-compose.prod.yml` 외에 WSL2·다중 서비스 Compose 스택을 쓰는 경우 `DEPLOY_WSL_DISTRO`, `DEPLOY_PROJECT`, `DEPLOY_COMPOSE_FILE`, `DEPLOY_ENV_FILE`, `DEPLOY_SERVICE`, `DEPLOY_IMAGE_VAR`, `DEPLOY_PROXY_CONTAINER`, `DEPLOY_INTERNAL_HEALTH_URL`, `DEPLOY_HEALTH_URL` 변수로 재정의할 수 있습니다. `DEPLOY_PROXY_CONTAINER` 지정 시 컨테이너 안에 `nginx`가 있으면 자동으로 reload하고, Caddy 등 Docker DNS를 동적 해석하는 프록시 컨테이너는 reload를 건너뜁니다. 내부 헬스체크(`DEPLOY_INTERNAL_HEALTH_URL`)도 `curl` → `wget` 순으로 폴백하며, 둘 다 없으면 로그 후 건너뛰고 `DEPLOY_HEALTH_URL` 헬스체크에 의존합니다.
    - GitHub **Environments**에 `production` 환경을 만들고 배포 브랜치를 `main`으로 제한하는 것을 권장합니다.
 3. **GHCR 패키지 가시성**: `ghcr.io/vaporlocomotive-dev/locomotive`가 Public이면 별도 설정 없이 pull 가능하며, Private으로 유지하는 경우 패키지 설정에서 이 저장소의 Actions 접근(`packages: read`)이 허용되어 있는지 확인하세요.
 4. **공개 저장소 보안 주의**: 공개(Public) 저장소에 연결된 self-hosted runner는 보안에 민감합니다. `cd.yml`은 `main` 브랜치 푸시·수동 실행만 허용하도록 제한되어 있으며, `production` 환경 보호 규칙(브랜치 제한/승인)과 호스트 격리를 함께 유지하세요.
+
+### 5. 서브패스(Subpath) 리버스 프록시 배포
+
+단독 도메인 대신 `https://example.com/treasure-hunter/` 같은 **하위 경로(subpath)** 아래에 앱을 배치할 때는 아래 규칙을 지켜야 합니다.
+
+- **상대 경로 에셋 (`base: './'`)**: 프론트엔드 Vite 빌드는 `base: './'`로 구성되어 있어 정적 에셋과 `./api/*` 호출이 현재 경로 기준으로 해석됩니다.
+- **후행 슬래시(trailing slash) 리다이렉트 필수**: `/treasure-hunter`처럼 슬래시 없이 접근하면 상대 경로가 상위 경로(`/assets/...`, `/api/...`)로 잘못 해석되므로, 프록시에서 반드시 `/treasure-hunter` → `/treasure-hunter/`(308/301) 리다이렉트를 설정하세요.
+- **경로 접두사(prefix) 제거 후 `:3001` 전달**: 백엔드는 루트(`/`)와 `/api/*`로 요청을 받으므로 프록시에서 `/treasure-hunter` 접두사를 제거해 백엔드(`app:3001`)로 전달해야 합니다.
+- **`PUBLIC_URL`·CORS·Steam OpenID `realm`**: 운영 `.env`에 `PUBLIC_URL=https://example.com/treasure-hunter`를 설정하면 백엔드가 자동으로 `openid.return_to`를 `{PUBLIC_URL}/api/auth/steam/callback`으로, `openid.realm`을 **후행 슬래시가 포함된 Origin**(`https://example.com/`)으로 생성하며, CORS 허용 Origin도 **Origin 단위**(`https://example.com`)로 등록합니다.
+
+```caddyfile
+# Caddy 예시
+redir /treasure-hunter /treasure-hunter/ 308
+handle_path /treasure-hunter/* {
+    reverse_proxy app:3001
+}
+```
+
+```nginx
+# Nginx 예시
+location = /treasure-hunter {
+    return 308 /treasure-hunter/;
+}
+location /treasure-hunter/ {
+    proxy_pass http://app:3001/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off; # SSE 스트리밍용
+}
+```
 
 ## 주요 기능
 
