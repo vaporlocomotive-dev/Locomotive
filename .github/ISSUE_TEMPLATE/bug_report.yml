@@ -1,0 +1,67 @@
+name: Bug Report
+description: 버그나 예기치 않은 동작을 제보합니다. / Report a bug or unexpected behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        버그를 제보해 주셔서 감사합니다. 보안 취약점은 공개 Issue 대신 **Security > Report a vulnerability**를 이용해 주세요.
+        (Please report security vulnerabilities privately via GitHub Private Vulnerability Reporting.)
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 버그 설명 / Bug Description
+      description: 어떤 문제가 발생했는지 간결하게 설명해 주세요.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 재현 방법 / Steps to Reproduce
+      description: 문제를 재현하기 위한 단계를 순서대로 작성해 주세요.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 기대 동작 vs 실제 동작 / Expected vs Actual Behavior
+      description: 정상적으로 동작했을 때의 결과와 실제로 발생한 결과를 비교해 주세요.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 실행 환경 / Environment
+      options:
+        - Live Demo (vaporlocomotive.dev/treasure-hunter/)
+        - Docker / docker-compose
+        - Local Dev (Vite + Rust)
+        - Self-hosted Reverse Proxy (Caddy / Nginx / Cloudflare Tunnel)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: 브라우저 / OS / Browser & OS
+      placeholder: "e.g. Chrome 135 / macOS 15, Safari / iOS 18"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 로그 또는 스크린샷 / Logs or Screenshots
+      description: 콘솔 오류, 서버 로그, 스크린샷을 첨부해 주세요. (API 키·세션 쿠키 등 민감 정보는 제거해 주세요.)
+    validations:
+      required: false

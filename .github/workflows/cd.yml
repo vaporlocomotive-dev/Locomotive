@@ -89,7 +89,7 @@ jobs:
       DEPLOY_INTERNAL_HEALTH_URL: ${{ vars.DEPLOY_INTERNAL_HEALTH_URL || '' }}
       DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL || 'http://127.0.0.1:3001/api/health' }}
     steps:
-      - if: ${{ vars.DEPLOY_COMPOSE_FILE == '' }}
+      - if: ${{ vars.DEPLOY_COMPOSE_FILE == '' || vars.DEPLOY_COMPOSE_FILE == 'docker-compose.prod.yml' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -97,73 +97,98 @@ jobs:
           sparse-checkout: docker-compose.prod.yml
           sparse-checkout-cone-mode: false
 
-      - name: Login to GHCR
+      - id: ghcr_login
+        name: Login to GHCR
         shell: powershell
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Continue"
-          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
-            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_COMPOSE_FILE
-            if ($LASTEXITCODE -ne 0) {
-              throw "Compose file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_COMPOSE_FILE"
+          $loggedIn = $false
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO) -and ($env:DEPLOY_WSL_DISTRO -cnotmatch '^[A-Za-z0-9._-]+$' -or $env:DEPLOY_WSL_DISTRO -match '[\r\n]')) {
+              throw "Invalid DEPLOY_WSL_DISTRO: '$($env:DEPLOY_WSL_DISTRO)'"
             }
-            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_ENV_FILE
-            if ($LASTEXITCODE -ne 0) {
-              throw "Env file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_ENV_FILE"
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_IMAGE_VAR) -and ($env:DEPLOY_IMAGE_VAR -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or $env:DEPLOY_IMAGE_VAR -match '[\r\n]')) {
+              throw "Invalid DEPLOY_IMAGE_VAR: '$($env:DEPLOY_IMAGE_VAR)'"
             }
-
-            $skipLogin = $false
-            wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker manifest inspect $env:IMAGE_REF *> $null
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "Image is publicly readable; skipping GHCR login."
-              $skipLogin = $true
+            if (-not [string]::IsNullOrWhiteSpace($env:GHCR_USER) -and ($env:GHCR_USER -cnotmatch '^[A-Za-z0-9-]+$' -or $env:GHCR_USER -match '[\r\n]')) {
+              throw "Invalid GHCR_USER: '$($env:GHCR_USER)'"
             }
 
-            if (-not $skipLogin) {
-              $prevWslEnv = $env:WSLENV
-              $env:WSLENV = if ([string]::IsNullOrWhiteSpace($prevWslEnv)) {
-                "GHCR_USER/u:GHCR_TOKEN/u"
-              } else {
-                "$($prevWslEnv.TrimEnd(':')):GHCR_USER/u:GHCR_TOKEN/u"
+            if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_COMPOSE_FILE
+              if ($LASTEXITCODE -ne 0) {
+                throw "Compose file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_COMPOSE_FILE"
               }
-              try {
-                wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec sh -c 'printf ''%s'' \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$GHCR_USER\" --password-stdin'
-                if ($LASTEXITCODE -ne 0) {
-                  throw "docker login in WSL failed (exit $LASTEXITCODE)"
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- test -f $env:DEPLOY_ENV_FILE
+              if ($LASTEXITCODE -ne 0) {
+                throw "Env file not found in WSL ($env:DEPLOY_WSL_DISTRO): $env:DEPLOY_ENV_FILE"
+              }
+
+              $skipLogin = $false
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker manifest inspect $env:IMAGE_REF *> $null
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "Image is publicly readable; skipping GHCR login."
+                $skipLogin = $true
+              }
+
+              if (-not $skipLogin) {
+                $prevWslEnv = $env:WSLENV
+                $env:WSLENV = if ([string]::IsNullOrWhiteSpace($prevWslEnv)) {
+                  "GHCR_USER/u:GHCR_TOKEN/u"
+                } else {
+                  "$($prevWslEnv.TrimEnd(':')):GHCR_USER/u:GHCR_TOKEN/u"
                 }
-              } finally {
-                $env:WSLENV = $prevWslEnv
-              }
-            }
-          } else {
-            if (-not (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE)) {
-              throw "Env file not found: $env:DEPLOY_ENV_FILE"
-            }
-            docker manifest inspect $env:IMAGE_REF *> $null
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "Image is publicly readable; skipping GHCR login."
-            } else {
-              $prevInputEnc = $null
-              $prevOutputEnc = $OutputEncoding
-              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-              try {
                 try {
-                  $prevInputEnc = [Console]::InputEncoding
-                  [Console]::InputEncoding = $utf8NoBom
-                } catch {}
-                $OutputEncoding = $utf8NoBom
-                $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
-                if ($LASTEXITCODE -ne 0) {
-                  throw "docker login failed (exit $LASTEXITCODE)"
+                  wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec sh -c 'printf ''%s'' \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$GHCR_USER\" --password-stdin'
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "docker login in WSL failed (exit $LASTEXITCODE)"
+                  }
+                  $loggedIn = $true
+                } finally {
+                  $env:WSLENV = $prevWslEnv
                 }
-              } finally {
-                if ($null -ne $prevInputEnc) {
-                  try { [Console]::InputEncoding = $prevInputEnc } catch {}
-                }
-                $OutputEncoding = $prevOutputEnc
               }
+            } else {
+              if (-not (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE)) {
+                throw "Env file not found: $env:DEPLOY_ENV_FILE"
+              }
+              docker manifest inspect $env:IMAGE_REF *> $null
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "Image is publicly readable; skipping GHCR login."
+              } else {
+                $prevInputEnc = $null
+                $prevOutputEnc = $OutputEncoding
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                try {
+                  try {
+                    $prevInputEnc = [Console]::InputEncoding
+                    [Console]::InputEncoding = $utf8NoBom
+                  } catch {}
+                  $OutputEncoding = $utf8NoBom
+                  $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "docker login failed (exit $LASTEXITCODE)"
+                  }
+                  $loggedIn = $true
+                } finally {
+                  if ($null -ne $prevInputEnc) {
+                    try { [Console]::InputEncoding = $prevInputEnc } catch {}
+                  }
+                  $OutputEncoding = $prevOutputEnc
+                }
+              }
+            }
+          } finally {
+            $loggedInVal = if ($loggedIn) { "true" } else { "false" }
+            if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_OUTPUT)) {
+              [System.IO.File]::AppendAllText(
+                $env:GITHUB_OUTPUT,
+                "logged_in=$loggedInVal`n",
+                (New-Object System.Text.UTF8Encoding($false))
+              )
             }
           }
 
@@ -172,6 +197,16 @@ jobs:
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           $ErrorActionPreference = "Continue"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO) -and ($env:DEPLOY_WSL_DISTRO -cnotmatch '^[A-Za-z0-9._-]+$' -or $env:DEPLOY_WSL_DISTRO -match '[\r\n]')) {
+            throw "Invalid DEPLOY_WSL_DISTRO: '$($env:DEPLOY_WSL_DISTRO)'"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:DEPLOY_IMAGE_VAR) -or $env:DEPLOY_IMAGE_VAR -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or $env:DEPLOY_IMAGE_VAR -match '[\r\n]') {
+            throw "Invalid DEPLOY_IMAGE_VAR: '$($env:DEPLOY_IMAGE_VAR)'"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL) -and ($env:DEPLOY_INTERNAL_HEALTH_URL -notmatch '^https?://' -or $env:DEPLOY_INTERNAL_HEALTH_URL -match '[\r\n]')) {
+            throw "Invalid DEPLOY_INTERNAL_HEALTH_URL: '$($env:DEPLOY_INTERNAL_HEALTH_URL)'"
+          }
 
           function Invoke-Docker {
             param([string[]]$DockerArgs)
@@ -236,49 +271,72 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               throw "docker compose pull $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
             }
-            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-deps", $env:DEPLOY_SERVICE))
-            if ($LASTEXITCODE -ne 0) {
-              throw "docker compose up $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
-            }
-            Invoke-ProxyReloadIfNginx
           } else {
             Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("pull"))
             if ($LASTEXITCODE -ne 0) {
               throw "docker compose pull failed (exit $LASTEXITCODE)"
             }
-            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--remove-orphans"))
-            if ($LASTEXITCODE -ne 0) {
-              throw "docker compose up failed (exit $LASTEXITCODE)"
-            }
           }
 
           $healthy = $false
-          for ($i = 1; $i -le 15; $i++) {
-            try {
-              if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
-                $safeUrl = $env:DEPLOY_INTERNAL_HEALTH_URL.Replace("'", "'\''")
-                $probeScript = "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 '$safeUrl'; else wget -qO- -T 5 '$safeUrl'; fi"
-                Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", $probeScript) | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                  throw "Internal health check failed (exit $LASTEXITCODE)"
-                }
+          $failureReason = $null
+
+          if ($singleServiceMode) {
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-deps", $env:DEPLOY_SERVICE))
+            if ($LASTEXITCODE -ne 0) {
+              $failureReason = "docker compose up $($env:DEPLOY_SERVICE) failed (exit $LASTEXITCODE)"
+            } else {
+              try {
+                Invoke-ProxyReloadIfNginx
+              } catch {
+                $failureReason = $_.Exception.Message
               }
-              $res = Invoke-RestMethod -UseBasicParsing -Uri $env:DEPLOY_HEALTH_URL -TimeoutSec 10 -ErrorAction Stop
-              if ($res.ok -eq $true) {
-                $healthy = $true
-                Write-Host "Health check passed on attempt $i"
-                break
-              }
-            } catch {
-              Write-Host "Waiting for backend (attempt $i/15): $($_.Exception.Message)"
             }
-            Start-Sleep -Seconds 2
+          } else {
+            Invoke-ComposeWithImage -ImageValue $env:IMAGE_REF -ComposeArgs ($baseComposeArgs + @("up", "-d", "--remove-orphans"))
+            if ($LASTEXITCODE -ne 0) {
+              $failureReason = "docker compose up failed (exit $LASTEXITCODE)"
+            }
+          }
+
+          if ($null -eq $failureReason) {
+            $skipInternalHealth = $false
+
+            for ($i = 1; $i -le 15; $i++) {
+              try {
+                if (-not $skipInternalHealth -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
+                  $safeUrl = $env:DEPLOY_INTERNAL_HEALTH_URL.Replace("'", "'\''")
+                  $probeScript = "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 '$safeUrl' >/dev/null; elif command -v wget >/dev/null 2>&1; then wget -qO- -T 5 '$safeUrl' >/dev/null; else echo __SKIP_INTERNAL_HEALTH__; fi"
+                  $internalOut = (Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", $probeScript) | Out-String)
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "Internal health check failed (exit $LASTEXITCODE)"
+                  }
+                  if ($internalOut -match '__SKIP_INTERNAL_HEALTH__') {
+                    Write-Host "Neither curl nor wget found in $($env:DEPLOY_PROXY_CONTAINER); skipping internal health check and relying on $($env:DEPLOY_HEALTH_URL)"
+                    $skipInternalHealth = $true
+                  }
+                }
+                $res = Invoke-RestMethod -UseBasicParsing -Uri $env:DEPLOY_HEALTH_URL -TimeoutSec 10 -ErrorAction Stop
+                if ($res.ok -eq $true) {
+                  $healthy = $true
+                  Write-Host "Health check passed on attempt $i"
+                  break
+                }
+              } catch {
+                Write-Host "Waiting for backend (attempt $i/15): $($_.Exception.Message)"
+              }
+              Start-Sleep -Seconds 2
+            }
+
+            if (-not $healthy) {
+              $failureReason = "Backend health check failed at $($env:DEPLOY_HEALTH_URL)"
+            }
           }
 
           if (-not $healthy) {
             Invoke-Docker (@("compose") + $baseComposeArgs + @("logs", "--tail=50", $env:DEPLOY_SERVICE))
             if (-not [string]::IsNullOrWhiteSpace($prevImage) -and $prevImage -ne $env:IMAGE_REF) {
-              Write-Warning "Health check failed; rolling back $($env:DEPLOY_SERVICE) to $prevImage"
+              Write-Warning "$failureReason; rolling back $($env:DEPLOY_SERVICE) to $prevImage"
               Invoke-ComposeWithImage -ImageValue $prevImage -ComposeArgs ($baseComposeArgs + @("up", "-d", "--no-build", "--no-deps", $env:DEPLOY_SERVICE))
               if ($LASTEXITCODE -eq 0) {
                 Invoke-ProxyReloadIfNginx -WarnOnly
@@ -287,7 +345,7 @@ jobs:
                 Write-Warning "Rollback command failed (exit $LASTEXITCODE) for $prevImage"
               }
             }
-            throw "Backend health check failed at $env:DEPLOY_HEALTH_URL"
+            throw $failureReason
           }
 
           Invoke-Docker @("tag", $env:IMAGE_REF, "$($env:IMAGE_REPO):latest")
@@ -298,8 +356,15 @@ jobs:
       - name: Clean up old app images & logout
         if: always()
         shell: powershell
+        env:
+          GHCR_LOGGED_IN: ${{ steps.ghcr_login.outputs.logged_in }}
         run: |
           $ErrorActionPreference = "Continue"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO) -and ($env:DEPLOY_WSL_DISTRO -cnotmatch '^[A-Za-z0-9._-]+$' -or $env:DEPLOY_WSL_DISTRO -match '[\r\n]')) {
+            Write-Warning "Skipping cleanup due to invalid DEPLOY_WSL_DISTRO: '$($env:DEPLOY_WSL_DISTRO)'"
+            exit 0
+          }
 
           function Invoke-Docker {
             param([string[]]$DockerArgs)
@@ -338,5 +403,7 @@ jobs:
           }
 
           Invoke-Docker @("image", "prune", "-f", "--filter", "label=org.opencontainers.image.source=https://github.com/${{ github.repository }}") | Out-Null
-          Invoke-Docker @("logout", "ghcr.io") | Out-Null
+          if ($env:GHCR_LOGGED_IN -eq "true") {
+            Invoke-Docker @("logout", "ghcr.io") | Out-Null
+          }
           exit 0
