@@ -680,46 +680,38 @@ pub async fn verify_steam_openid_callback(
 mod tests {
     use super::*;
 
-    const TEST_SECRET: &str = "7f4e9b2c1a8d6f305e9c2a4b7d1f8e360a9c5b2d4e7f1a8c";
     const TEST_STATE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
     #[test]
     fn session_token_sign_verify_tamper_expiry_and_weak_secret_rejection() {
         let now = 1_700_000_000;
         let steam_id = "76561198000000001";
+        let secret = crate::config::generate_ephemeral_session_secret();
+        let wrong_secret = crate::config::generate_ephemeral_session_secret();
+        let weak_secret = format!("change-me-{}", Uuid::new_v4().simple());
 
-        let token = create_session_token(steam_id, TEST_SECRET, now).expect("create token");
+        let token = create_session_token(steam_id, &secret, now).expect("create token");
         assert_eq!(
-            verify_session_token(&token, TEST_SECRET, now + 10).as_deref(),
+            verify_session_token(&token, &secret, now + 10).as_deref(),
             Some(steam_id)
         );
 
         // Wrong secret fails
-        assert_eq!(
-            verify_session_token(
-                &token,
-                "1c8f4a2e9d7b6053e1a9c4b7f2d8e5063a1c9f4b2d7e8a5c",
-                now + 10
-            ),
-            None
-        );
+        assert_eq!(verify_session_token(&token, &wrong_secret, now + 10), None);
 
         // Weak / placeholder secret rejected on both sign and verify
-        assert!(create_session_token(steam_id, "change-me-to-a-long-random-secret", now).is_err());
-        assert_eq!(
-            verify_session_token(&token, "change-me-to-a-long-random-secret", now + 10),
-            None
-        );
+        assert!(create_session_token(steam_id, &weak_secret, now).is_err());
+        assert_eq!(verify_session_token(&token, &weak_secret, now + 10), None);
 
         // Expired token fails
         assert_eq!(
-            verify_session_token(&token, TEST_SECRET, now + SESSION_TTL_SECS + 1),
+            verify_session_token(&token, &secret, now + SESSION_TTL_SECS + 1),
             None
         );
 
         // Tampered payload fails
         let tampered = token.replacen("76561198000000001", "76561198000000002", 1);
-        assert_eq!(verify_session_token(&tampered, TEST_SECRET, now + 10), None);
+        assert_eq!(verify_session_token(&tampered, &secret, now + 10), None);
     }
 
     #[test]
@@ -982,7 +974,8 @@ mod tests {
     #[test]
     fn extract_session_steam_id_from_multiple_cookies() {
         let now = 1_700_000_000;
-        let token = create_session_token("76561198012345678", TEST_SECRET, now).expect("token");
+        let secret = crate::config::generate_ephemeral_session_secret();
+        let token = create_session_token("76561198012345678", &secret, now).expect("token");
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -992,7 +985,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            extract_session_steam_id(&headers, TEST_SECRET, now + 1).as_deref(),
+            extract_session_steam_id(&headers, &secret, now + 1).as_deref(),
             Some("76561198012345678")
         );
     }
