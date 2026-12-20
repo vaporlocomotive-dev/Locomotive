@@ -75,7 +75,7 @@ pub struct BacklogQuery {
 
 const MAX_API_BODY_BYTES: usize = 64 * 1024;
 const MAX_INPUT_LEN: usize = 256;
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.steamstatic.com https://steamcdn-a.akamaihd.net data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.steamstatic.com https://steamcdn-a.akamaihd.net https://steamuserimages-a.akamaihd.net https://steamstore-a.akamaihd.net data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 pub fn api_router(state: AppState) -> Router {
     Router::new()
@@ -125,11 +125,8 @@ fn extract_origin_from_referer(referer: &str) -> Option<String> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let host = parsed.host_str()?;
-    match parsed.port() {
-        Some(port) => Some(format!("{scheme}://{host}:{port}")),
-        None => Some(format!("{scheme}://{host}")),
-    }
+    let origin = parsed.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
 }
 
 fn is_forbidden_form_content_type(content_type: &str) -> bool {
@@ -157,11 +154,13 @@ async fn csrf_protection_middleware(
     ) {
         let headers = request.headers();
 
-        if let Some(sec_fetch_site) = headers
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-        {
+        for sec_fetch_val in headers.get_all("sec-fetch-site") {
+            let Ok(sec_fetch_site) = sec_fetch_val.to_str().map(str::trim) else {
+                return AppError::Forbidden(
+                    "교차 출처(Cross-Site) 상태 변경 요청이 차단되었습니다.".to_string(),
+                )
+                .into_response();
+            };
             if sec_fetch_site.eq_ignore_ascii_case("cross-site") {
                 return AppError::Forbidden(
                     "교차 출처(Cross-Site) 상태 변경 요청이 차단되었습니다.".to_string(),
@@ -170,29 +169,41 @@ async fn csrf_protection_middleware(
             }
         }
 
-        if let Some(origin_val) = headers.get(ORIGIN) {
-            let valid = origin_val
-                .to_str()
-                .ok()
-                .map(str::trim)
-                .is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == origin));
+        let origin_headers: Vec<_> = headers.get_all(ORIGIN).iter().collect();
+        if !origin_headers.is_empty() {
+            let valid = origin_headers.len() == 1
+                && origin_headers[0]
+                    .to_str()
+                    .ok()
+                    .map(str::trim)
+                    .is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == origin));
             if !valid {
                 return AppError::Forbidden("허용되지 않은 Origin 요청입니다.".to_string())
                     .into_response();
             }
-        } else if let Some(referer_val) = headers.get(REFERER) {
-            let valid = referer_val
-                .to_str()
-                .ok()
-                .and_then(extract_origin_from_referer)
-                .is_some_and(|origin| allowed_origins.iter().any(|allowed| allowed == &origin));
-            if !valid {
-                return AppError::Forbidden("허용되지 않은 Referer 요청입니다.".to_string())
-                    .into_response();
+        } else {
+            let referer_headers: Vec<_> = headers.get_all(REFERER).iter().collect();
+            if !referer_headers.is_empty() {
+                let valid = referer_headers.len() == 1
+                    && referer_headers[0]
+                        .to_str()
+                        .ok()
+                        .and_then(extract_origin_from_referer)
+                        .is_some_and(|origin| {
+                            allowed_origins.iter().any(|allowed| allowed == &origin)
+                        });
+                if !valid {
+                    return AppError::Forbidden("허용되지 않은 Referer 요청입니다.".to_string())
+                        .into_response();
+                }
             }
         }
 
-        if let Some(content_type) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        for content_type_val in headers.get_all(CONTENT_TYPE) {
+            let Ok(content_type) = content_type_val.to_str() else {
+                return AppError::Forbidden("지원하지 않는 Content-Type 요청입니다.".to_string())
+                    .into_response();
+            };
             if is_forbidden_form_content_type(content_type) {
                 return AppError::Forbidden("지원하지 않는 Content-Type 요청입니다.".to_string())
                     .into_response();
@@ -1342,6 +1353,7 @@ mod tests {
 
         // HTML form submission Content-Type blocked
         let form_post = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1353,6 +1365,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(form_post.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Origin headers blocked even when first is allowed
+        let dup_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(ORIGIN, "http://localhost:5173")
+                    .header(ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_origin.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Content-Type headers blocked when any is a forbidden form MIME type
+        let dup_content_type = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header(ORIGIN, "http://localhost:5173")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_TYPE, "text/plain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_content_type.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Sec-Fetch-Site headers blocked when any is cross-site
+        let dup_sec_fetch = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/logout")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_sec_fetch.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

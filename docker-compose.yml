@@ -14,4 +14,8 @@ services:
       RUST_LOG: "${RUST_LOG:-info,steam_metacritic_backend=debug}"
     volumes:
       - ./data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped

@@ -7,17 +7,21 @@ const STEAM_PROFILE_HOSTS = [
 ] as const;
 const STEAM_MEDIA_HOST_SUFFIXES = [
   '.steamstatic.com',
-  '.akamaihd.net',
 ] as const;
 const STEAM_MEDIA_EXACT_HOSTS = [
   'steamstatic.com',
-  'akamaihd.net',
+  'steamcdn-a.akamaihd.net',
+  'steamuserimages-a.akamaihd.net',
+  'steamstore-a.akamaihd.net',
 ] as const;
 
 const STEAM_LAUNCH_URL_PATTERN = /^steam:\/\/run\/[1-9]\d{0,9}$/;
 
 function hostMatchesAllowlist(hostname: string, allowedHosts: readonly string[]): boolean {
   const lower = hostname.toLowerCase();
+  if (!lower || lower.startsWith('.') || lower.endsWith('.')) {
+    return false;
+  }
   return allowedHosts.some((allowed) => {
     const normalized = allowed.toLowerCase();
     if (normalized.startsWith('.')) {
@@ -53,7 +57,7 @@ export function sanitizeHttpUrl(
     return null;
   }
 
-  if (allowedHosts && !hostMatchesAllowlist(parsed.hostname, allowedHosts)) {
+  if (allowedHosts && (parsed.port !== '' || !hostMatchesAllowlist(parsed.hostname, allowedHosts))) {
     return null;
   }
 
