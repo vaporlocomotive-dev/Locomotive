@@ -204,14 +204,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:DEPLOY_IMAGE_VAR) -or $env:DEPLOY_IMAGE_VAR -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or $env:DEPLOY_IMAGE_VAR -match '[\r\n]') {
             throw "Invalid DEPLOY_IMAGE_VAR: '$($env:DEPLOY_IMAGE_VAR)'"
           }
-          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL) -and ($env:DEPLOY_INTERNAL_HEALTH_URL -notmatch '^https?://' -or $env:DEPLOY_INTERNAL_HEALTH_URL -match '[\r\n]')) {
+          if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL) -and ($env:DEPLOY_INTERNAL_HEALTH_URL -cnotmatch '^https?://[A-Za-z0-9._:/?=&%-]+$' -or $env:DEPLOY_INTERNAL_HEALTH_URL -match '[\r\n]')) {
             throw "Invalid DEPLOY_INTERNAL_HEALTH_URL: '$($env:DEPLOY_INTERNAL_HEALTH_URL)'"
           }
 
           function Invoke-Docker {
             param([string[]]$DockerArgs)
             if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
-              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker @DockerArgs
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec docker @DockerArgs
             } else {
               docker @DockerArgs
             }
@@ -223,7 +223,7 @@ jobs:
               [string[]]$ComposeArgs
             )
             if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
-              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- env "$($env:DEPLOY_IMAGE_VAR)=$ImageValue" docker compose @ComposeArgs
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec env "$($env:DEPLOY_IMAGE_VAR)=$ImageValue" docker compose @ComposeArgs
             } else {
               [Environment]::SetEnvironmentVariable($env:DEPLOY_IMAGE_VAR, $ImageValue, "Process")
               docker compose @ComposeArgs
@@ -300,14 +300,13 @@ jobs:
           }
 
           if ($null -eq $failureReason) {
+            $internalCheckScript = 'set -f; IFS=; if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 $HEALTH_URL >/dev/null; elif command -v wget >/dev/null 2>&1; then wget -qO- -T 5 $HEALTH_URL >/dev/null; else echo __SKIP_INTERNAL_HEALTH__; fi'
             $skipInternalHealth = $false
 
             for ($i = 1; $i -le 15; $i++) {
               try {
                 if (-not $skipInternalHealth -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_PROXY_CONTAINER) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_INTERNAL_HEALTH_URL)) {
-                  $safeUrl = $env:DEPLOY_INTERNAL_HEALTH_URL.Replace("'", "'\''")
-                  $probeScript = "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 '$safeUrl' >/dev/null; elif command -v wget >/dev/null 2>&1; then wget -qO- -T 5 '$safeUrl' >/dev/null; else echo __SKIP_INTERNAL_HEALTH__; fi"
-                  $internalOut = (Invoke-Docker @("exec", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", $probeScript) | Out-String)
+                  $internalOut = (Invoke-Docker @("exec", "-e", "HEALTH_URL=$($env:DEPLOY_INTERNAL_HEALTH_URL)", $env:DEPLOY_PROXY_CONTAINER, "sh", "-c", $internalCheckScript) | Out-String)
                   if ($LASTEXITCODE -ne 0) {
                     throw "Internal health check failed (exit $LASTEXITCODE)"
                   }
@@ -369,7 +368,7 @@ jobs:
           function Invoke-Docker {
             param([string[]]$DockerArgs)
             if (-not [string]::IsNullOrWhiteSpace($env:DEPLOY_WSL_DISTRO)) {
-              wsl.exe -d $env:DEPLOY_WSL_DISTRO -- docker @DockerArgs
+              wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec docker @DockerArgs
             } else {
               docker @DockerArgs
             }
