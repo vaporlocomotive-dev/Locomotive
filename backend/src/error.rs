@@ -40,7 +40,9 @@ pub fn redact_sensitive_detail(input: &str) -> String {
             "api_key=",
             "key=",
             "steam_backlog_session=",
+            "steam_openid_state=",
             "session_secret=",
+            "openid.sig=",
         ]
         .iter()
         .find(|prefix| {
@@ -53,7 +55,7 @@ pub fn redact_sensitive_detail(input: &str) -> String {
                     bytes[i - 1],
                     b'?' | b'&' | b' ' | b';' | b',' | b'(' | b'"' | b'\''
                 );
-            boundary_ok && input[i..i + len].eq_ignore_ascii_case(prefix)
+            boundary_ok && bytes[i..i + len].eq_ignore_ascii_case(prefix.as_bytes())
         });
 
         if let Some(prefix) = matched_prefix {
@@ -203,12 +205,35 @@ mod tests {
         let redacted = redact_sensitive_detail(leaked);
         assert!(!redacted.contains("SECRET_KEY_1234567890ABCDEF"));
         assert!(redacted.contains("key=[REDACTED]&vanityurl=gabe"));
+
+        let cookie_leaked = "Cookie: steam_backlog_session=abc.123.sig; steam_openid_state=state999; openid.sig=sigVal123==";
+        let cookie_redacted = redact_sensitive_detail(cookie_leaked);
+        assert!(!cookie_redacted.contains("abc.123.sig"));
+        assert!(!cookie_redacted.contains("state999"));
+        assert!(!cookie_redacted.contains("sigVal123=="));
+        assert!(cookie_redacted.contains("steam_backlog_session=[REDACTED]"));
+        assert!(cookie_redacted.contains("steam_openid_state=[REDACTED]"));
+        assert!(cookie_redacted.contains("openid.sig=[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_sensitive_detail_handles_multibyte_utf8_without_panicking() {
+        // Previously panicked on `&input[i..i + len]` when `i + len` landed inside a multi-byte Hangul char.
+        let korean_only = "메타크리틱 캐시 조회 실패: Steam Store API 요청 실패 (상세 오류)";
+        assert_eq!(redact_sensitive_detail(korean_only), korean_only);
+
+        let korean_with_secret =
+            "요청 실패: https://api.steampowered.com/?key=SECRET_KOREAN_123&lang=한국어";
+        let redacted = redact_sensitive_detail(korean_with_secret);
+        assert!(!redacted.contains("SECRET_KOREAN_123"));
+        assert!(redacted.contains("key=[REDACTED]&lang=한국어"));
     }
 
     #[tokio::test]
-    async fn steam_upstream_error_never_leaks_internal_details_or_api_key_in_response() {
+    async fn steam_upstream_and_internal_korean_errors_never_panic_or_leak_secrets() {
         let err = AppError::SteamUpstream(
-            "failed GET https://api.steampowered.com/?key=TOPSECRETKEY12345".to_string(),
+            "Steam Store API 요청 실패: https://api.steampowered.com/?key=TOPSECRETKEY12345"
+                .to_string(),
         );
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -217,5 +242,20 @@ mod tests {
         assert!(!text.contains("TOPSECRETKEY12345"));
         assert!(!text.contains("api.steampowered.com"));
         assert!(text.contains("STEAM_UPSTREAM_ERROR"));
+
+        let internal = AppError::Internal(
+            "메타크리틱 캐시 조회 실패: session_secret=SUPERSECRET999".to_string(),
+        );
+        let internal_resp = internal.into_response();
+        assert_eq!(internal_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let internal_body = internal_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let internal_text = String::from_utf8(internal_body.to_vec()).unwrap();
+        assert!(!internal_text.contains("SUPERSECRET999"));
+        assert!(internal_text.contains("INTERNAL_ERROR"));
     }
 }

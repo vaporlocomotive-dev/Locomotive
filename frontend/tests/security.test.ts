@@ -53,6 +53,10 @@ test('URL sanitizers reject javascript:, data:, vbscript:, credentials, and spoo
     'https://user:pass@www.metacritic.com/game/pc/portal-2',
     'https://metacritic.com.evil.com/game/pc/portal-2',
     'https://evil-metacritic.com/game/pc/portal-2',
+    'https://.metacritic.com/game/pc/portal-2',
+    'https://www.metacritic.com:8443/game/pc/portal-2',
+    'https://evil.akamaihd.net/pixel.png',
+    'https://akamaihd.net/pixel.png',
     'https://evil.com/store',
   ];
 
@@ -82,6 +86,18 @@ test('URL sanitizers reject javascript:, data:, vbscript:, credentials, and spoo
   assert.equal(
     sanitizeSteamImageUrl('https://avatars.fastly.steamstatic.com/abc_full.jpg'),
     'https://avatars.fastly.steamstatic.com/abc_full.jpg',
+  );
+  assert.equal(
+    sanitizeSteamImageUrl('https://steamcdn-a.akamaihd.net/steamcommunity/public/images/avatars/ab/test.jpg'),
+    'https://steamcdn-a.akamaihd.net/steamcommunity/public/images/avatars/ab/test.jpg',
+  );
+  assert.equal(
+    sanitizeSteamImageUrl('https://steamuserimages-a.akamaihd.net/ugc/123/img.jpg'),
+    'https://steamuserimages-a.akamaihd.net/ugc/123/img.jpg',
+  );
+  assert.equal(
+    sanitizeSteamImageUrl('https://steamcdn-a.akamaihd.net:8443/img.jpg'),
+    null,
   );
 });
 

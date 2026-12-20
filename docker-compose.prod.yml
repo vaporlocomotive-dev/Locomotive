@@ -6,6 +6,7 @@ services:
     ports:
       - "127.0.0.1:3001:3001"
     environment:
+      APP_ENV: "production"
       BIND_ADDR: "0.0.0.0"
       PORT: "3001"
       PUBLIC_URL: "${PUBLIC_URL:?Set PUBLIC_URL in .env (e.g. https://steam.example.com)}"
@@ -16,6 +17,10 @@ services:
       RUST_LOG: "${RUST_LOG:-info,steam_metacritic_backend=info}"
     volumes:
       - locomotive_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
   cloudflared:
@@ -25,6 +30,10 @@ services:
       TUNNEL_TOKEN: "${TUNNEL_TOKEN:?Set TUNNEL_TOKEN in .env}"
     depends_on:
       - app
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
 
 volumes:

@@ -401,7 +401,7 @@ jobs:
             }
           }
 
-          Invoke-Docker @("image", "prune", "-f", "--filter", "label=org.opencontainers.image.source=https://github.com/${{ github.repository }}") | Out-Null
+          Invoke-Docker @("image", "prune", "-f", "--filter", "label=org.opencontainers.image.source=https://github.com/$($env:GITHUB_REPOSITORY)") | Out-Null
           if ($env:GHCR_LOGGED_IN -eq "true") {
             Invoke-Docker @("logout", "ghcr.io") | Out-Null
           }

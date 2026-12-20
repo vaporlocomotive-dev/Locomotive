@@ -37,8 +37,9 @@ const STEAM_PROFILE_ALLOWED_HOSTS: &[&str] = &[
 const STEAM_MEDIA_ALLOWED_HOSTS: &[&str] = &[
     "steamstatic.com",
     ".steamstatic.com",
-    "akamaihd.net",
-    ".akamaihd.net",
+    "steamcdn-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+    "steamstore-a.akamaihd.net",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,10 +307,13 @@ pub fn filter_backlog_games(
 
 fn host_matches_allowlist(host: &str, allowed_hosts: &[&str]) -> bool {
     let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('.') || lower.ends_with('.') {
+        return false;
+    }
     allowed_hosts.iter().any(|allowed| {
         let norm = allowed.to_ascii_lowercase();
         if let Some(suffix) = norm.strip_prefix('.') {
-            lower.ends_with(&format!(".{suffix}"))
+            lower.len() > suffix.len() + 1 && lower.ends_with(&format!(".{suffix}"))
         } else {
             lower == norm
         }
@@ -327,7 +331,11 @@ pub fn sanitize_upstream_url(
     }
     let parsed = Url::parse(trimmed).ok()?;
     let scheme_ok = parsed.scheme() == "https" || (allow_http && parsed.scheme() == "http");
-    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+    if !scheme_ok
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let host = parsed.host_str()?;
@@ -808,11 +816,17 @@ impl SteamClient {
                     )));
                 }
 
-                envelope.response.steamid.ok_or_else(|| {
+                let steam_id = envelope.response.steamid.ok_or_else(|| {
                     AppError::SteamUserNotFound(format!(
                         "'{vanity}'의 SteamID64를 확인할 수 없습니다."
                     ))
-                })
+                })?;
+                if !is_valid_steam_id64(&steam_id) {
+                    return Err(AppError::SteamUpstream(
+                        "Steam ResolveVanityURL returned invalid steamid".to_string(),
+                    ));
+                }
+                Ok(steam_id)
             }
         }
     }
@@ -1456,6 +1470,51 @@ mod tests {
                 "https://user:pass@www.metacritic.com/game",
                 METACRITIC_ALLOWED_HOSTS,
                 true
+            ),
+            None
+        );
+        // Reject leading-dot host and non-default ports
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://.metacritic.com/game",
+                METACRITIC_ALLOWED_HOSTS,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://www.metacritic.com:8443/game",
+                METACRITIC_ALLOWED_HOSTS,
+                true
+            ),
+            None
+        );
+        // Allow Valve's Steam Akamai hosts, reject arbitrary multi-tenant akamaihd.net subdomains
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/avatars/ab/test.jpg",
+                STEAM_MEDIA_ALLOWED_HOSTS,
+                false
+            )
+            .as_deref(),
+            Some(
+                "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/avatars/ab/test.jpg"
+            )
+        );
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://attacker.akamaihd.net/pixel.png",
+                STEAM_MEDIA_ALLOWED_HOSTS,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_upstream_url(
+                "https://akamaihd.net/pixel.png",
+                STEAM_MEDIA_ALLOWED_HOSTS,
+                false
             ),
             None
         );

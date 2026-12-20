@@ -14,7 +14,11 @@ backend/.env.*
 frontend/.env
 frontend/.env.*
 !frontend/.env.example
+data/
 backend/data/
 *.db*
+*.sqlite*
+*.pem
+*.key
 *.log
 .DS_Store
