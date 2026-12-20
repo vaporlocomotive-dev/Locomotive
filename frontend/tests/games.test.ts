@@ -75,6 +75,8 @@ test('formatLastPlayed handles relative days, months, years, and missing timesta
   assert.equal(formatLastPlayed(now - 3600, 30, now), '오늘 플레이');
   assert.equal(formatLastPlayed(now - 10 * 86_400, 30, now), '10일 전');
   assert.equal(formatLastPlayed(now - 400 * 86_400, 30, now)?.startsWith('1년 1개월 전'), true);
+  assert.equal(formatLastPlayed(now - 362 * 86_400, 30, now), '11개월 전');
+  assert.equal(formatLastPlayed(now - 725 * 86_400, 30, now)?.startsWith('1년 11개월 전'), true);
 });
 
 test('filterAndSortGames respects bucket, price, platform, scoreTier, bookmarks, hidden, and custom maxPlaytime', () => {

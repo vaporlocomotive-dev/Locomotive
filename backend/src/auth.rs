@@ -348,6 +348,18 @@ pub fn parse_openid_nonce_timestamp(response_marker: &str) -> Option<i64> {
         return None;
     }
 
+    if !bytes[0..4]
+        .iter()
+        .chain(&bytes[5..7])
+        .chain(&bytes[8..10])
+        .chain(&bytes[11..13])
+        .chain(&bytes[14..16])
+        .chain(&bytes[17..19])
+        .all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+
     let year: i64 = ts[0..4].parse().ok()?;
     let month: u32 = ts[5..7].parse().ok()?;
     let day: u32 = ts[8..10].parse().ok()?;
@@ -764,6 +776,10 @@ mod tests {
             Some(1_709_164_800)
         );
         assert_eq!(parse_openid_nonce_timestamp("not-a-nonce"), None);
+        assert_eq!(
+            parse_openid_nonce_timestamp("2025-+6-+5T+1:+2:+3Zabc"),
+            None
+        );
     }
 
     fn sample_openid_params() -> HashMap<String, String> {
