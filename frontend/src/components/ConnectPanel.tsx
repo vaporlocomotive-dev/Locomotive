@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ExternalLink,
   History,
+  Info,
   KeyRound,
   Search,
   Sparkles,
@@ -112,14 +113,14 @@ export function ConnectPanel({
 
           <div className="mt-6">
             <a
-              href="/api/auth/steam/login"
+              href="api/auth/steam/login"
               className="flex w-full items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-[#4c6b22] to-[#5c7e10] px-5 py-3 text-sm font-bold text-white shadow-lg shadow-lime-950/50 transition hover:brightness-110"
             >
               <span>Steam으로 로그인</span>
               <ArrowRight className="h-4 w-4" />
             </a>
             <p className="mt-2.5 text-center text-[11px] text-slate-500">
-              프로필 공개 설정의 &ldquo;게임 세부 정보&rdquo;가 공개 상태여야 라이브러리를 불러올 수 있습니다.
+              아래 안내에 따라 &ldquo;게임 세부 정보&rdquo;를 공개로 설정해야 조회할 수 있습니다.
             </p>
           </div>
         </div>
@@ -155,6 +156,66 @@ export function ConnectPanel({
             </button>
           </form>
         </div>
+      </div>
+
+      {/* Steam privacy settings guide */}
+      <div className="mt-6 rounded-2xl border border-slate-800/90 bg-slate-900/50 p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-100">
+                Steam &ldquo;게임 세부 정보&rdquo; 공개 설정 안내
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                보유 게임 목록과 플레이 시간을 불러오려면 Steam 공개 설정이 필요합니다.
+              </p>
+            </div>
+          </div>
+          <a
+            href="https://steamcommunity.com/my/edit/settings"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-300 transition hover:bg-sky-500/20 hover:text-sky-200"
+          >
+            <span>Steam 공개 설정 열기</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </div>
+
+        <ol className="mt-4 grid gap-3 sm:grid-cols-3">
+          <li className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-3.5">
+            <p className="text-xs font-semibold text-slate-200">
+              <span className="mr-1.5 text-sky-400">1.</span>프로필 수정 &gt; 공개 설정
+            </p>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+              Steam 로그인 후 위 버튼으로 이동하거나 프로필의 <strong>프로필 수정 &gt; 공개 설정</strong>을
+              엽니다.
+            </p>
+          </li>
+          <li className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-3.5">
+            <p className="text-xs font-semibold text-slate-200">
+              <span className="mr-1.5 text-sky-400">2.</span>게임 세부 정보 공개
+            </p>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+              <strong>내 프로필</strong>과 <strong>게임 세부 정보</strong>를 모두{' '}
+              <strong>공개</strong>로 변경합니다. (친구 전용·비공개는 조회 불가)
+            </p>
+          </li>
+          <li className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-3.5">
+            <p className="text-xs font-semibold text-slate-200">
+              <span className="mr-1.5 text-sky-400">3.</span>플레이 시간 비공개 해제
+            </p>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+              미플레이·1시간 이하 필터링을 위해 아래 <strong>총 플레이 시간 비공개</strong> 체크를
+              해제합니다.
+            </p>
+          </li>
+        </ol>
+
+        <p className="mt-3 text-[11px] text-slate-500">
+          변경 사항은 Steam에 자동 저장되며, 반영까지 잠시 걸릴 수 있습니다.
+        </p>
       </div>
 
       {/* Demo mode */}
