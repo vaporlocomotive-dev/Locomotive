@@ -188,8 +188,8 @@ impl MetacriticJobManager {
             )));
         }
 
-        let mut seen = HashSet::with_capacity(app_ids.len());
-        let mut deduped = Vec::with_capacity(app_ids.len());
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::new();
         for app_id in app_ids {
             if seen.insert(app_id) {
                 deduped.push(app_id);

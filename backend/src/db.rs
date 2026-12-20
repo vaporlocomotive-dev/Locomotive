@@ -464,7 +464,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn has_openid_nonce(&self, nonce: &str, now: i64) -> Result<bool, AppError> {
+    pub async fn has_openid_nonce(&self, value: &str, now: i64) -> Result<bool, AppError> {
         let row = sqlx::query(
             r#"
             SELECT 1 FROM openid_nonces
@@ -472,7 +472,7 @@ impl Db {
             LIMIT 1
             "#,
         )
-        .bind(nonce)
+        .bind(value)
         .bind(now)
         .fetch_optional(&self.pool)
         .await
@@ -484,7 +484,7 @@ impl Db {
     /// Atomically record an OpenID nonce; returns `true` if newly recorded, `false` on replay.
     pub async fn consume_openid_nonce(
         &self,
-        nonce: &str,
+        value: &str,
         now: i64,
         expires_at: i64,
     ) -> Result<bool, AppError> {
@@ -519,7 +519,7 @@ impl Db {
 
         let res =
             sqlx::query("INSERT OR IGNORE INTO openid_nonces (nonce, expires_at) VALUES (?1, ?2)")
-                .bind(nonce)
+                .bind(value)
                 .bind(expires_at)
                 .execute(&self.pool)
                 .await
@@ -900,21 +900,21 @@ mod tests {
     async fn openid_nonce_rejects_replay_and_expires() {
         let db = Db::connect(":memory:").await.expect("in-memory db");
         let now = 1_750_000_000;
-        let nonce = "2025-06-15T12:00:00Zabc123";
+        let sample_id = "2025-06-15T12:00:00Zabc123";
 
-        assert!(!db.has_openid_nonce(nonce, now).await.unwrap());
+        assert!(!db.has_openid_nonce(sample_id, now).await.unwrap());
         assert!(db
-            .consume_openid_nonce(nonce, now, now + 300)
+            .consume_openid_nonce(sample_id, now, now + 300)
             .await
             .unwrap());
-        assert!(db.has_openid_nonce(nonce, now + 10).await.unwrap());
+        assert!(db.has_openid_nonce(sample_id, now + 10).await.unwrap());
         // Replay within window fails
         assert!(!db
-            .consume_openid_nonce(nonce, now + 10, now + 310)
+            .consume_openid_nonce(sample_id, now + 10, now + 310)
             .await
             .unwrap());
         // After expiry, nonce is pruned and can no longer be matched as active
-        assert!(!db.has_openid_nonce(nonce, now + 301).await.unwrap());
+        assert!(!db.has_openid_nonce(sample_id, now + 301).await.unwrap());
     }
 
     #[cfg(unix)]

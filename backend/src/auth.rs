@@ -299,15 +299,15 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 }
 
 /// Parse an OpenID 2.0 `response_nonce` (`YYYY-MM-DDTHH:MM:SSZ<unique>`) into Unix seconds.
-pub fn parse_openid_nonce_timestamp(nonce: &str) -> Option<i64> {
-    if nonce.len() < 21 || nonce.len() > 255 {
+pub fn parse_openid_nonce_timestamp(raw: &str) -> Option<i64> {
+    if raw.len() < 21 || raw.len() > 255 {
         return None;
     }
-    if !nonce.is_ascii() || nonce.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+    if !raw.is_ascii() || raw.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return None;
     }
 
-    let ts = &nonce[..20];
+    let ts = &raw[..20];
     let bytes = ts.as_bytes();
     if bytes[4] != b'-'
         || bytes[7] != b'-'
@@ -499,24 +499,26 @@ pub fn validate_openid_callback_params(
         }
     }
 
-    let nonce = params
-        .get("openid.response_nonce")
-        .map(String::as_str)
-        .unwrap_or("");
-    let nonce_ts = parse_openid_nonce_timestamp(nonce).ok_or_else(|| {
+    let Some(response_id) = params.get("openid.response_nonce").map(String::as_str) else {
+        return Err(OpenIdError::new(
+            OpenIdErrorCode::InvalidResponse,
+            "Missing openid.response_nonce",
+        ));
+    };
+    let response_ts = parse_openid_nonce_timestamp(response_id).ok_or_else(|| {
         OpenIdError::new(
             OpenIdErrorCode::InvalidResponse,
             "Invalid openid.response_nonce format",
         )
     })?;
-    if (now - nonce_ts).abs() > OPENID_NONCE_WINDOW_SECS {
+    if (now - response_ts).abs() > OPENID_NONCE_WINDOW_SECS {
         return Err(OpenIdError::new(
             OpenIdErrorCode::ReplayDetected,
             "openid.response_nonce timestamp outside allowed window",
         ));
     }
 
-    Ok((steam_id, nonce.to_string()))
+    Ok((steam_id, response_id.to_string()))
 }
 
 pub fn parse_check_authentication_response(body: &str) -> bool {
@@ -536,8 +538,8 @@ pub fn parse_check_authentication_response(body: &str) -> bool {
 }
 
 /// Compute nonce persistence expiry covering positive clock skew within the allowed window.
-pub fn openid_nonce_expires_at(now: i64, nonce: &str) -> i64 {
-    let base = parse_openid_nonce_timestamp(nonce)
+pub fn openid_nonce_expires_at(now: i64, raw: &str) -> i64 {
+    let base = parse_openid_nonce_timestamp(raw)
         .map(|ts| now.max(ts))
         .unwrap_or(now);
     base.saturating_add(OPENID_NONCE_WINDOW_SECS + 1)
@@ -551,10 +553,10 @@ pub async fn verify_steam_openid_callback(
     params: &HashMap<String, String>,
     now: i64,
 ) -> Result<String, OpenIdError> {
-    let (steam_id, nonce) =
+    let (steam_id, response_id) =
         validate_openid_callback_params(public_url, expected_state, params, now)?;
 
-    let already_used = db.has_openid_nonce(&nonce, now).await.map_err(|_| {
+    let already_used = db.has_openid_nonce(&response_id, now).await.map_err(|_| {
         OpenIdError::new(
             OpenIdErrorCode::UpstreamError,
             "Failed to check OpenID nonce store",
@@ -622,9 +624,9 @@ pub async fn verify_steam_openid_callback(
         ));
     }
 
-    let expires_at = openid_nonce_expires_at(now, &nonce);
+    let expires_at = openid_nonce_expires_at(now, &response_id);
     let consumed = db
-        .consume_openid_nonce(&nonce, now, expires_at)
+        .consume_openid_nonce(&response_id, now, expires_at)
         .await
         .map_err(|_| {
             OpenIdError::new(
@@ -924,10 +926,10 @@ mod tests {
     fn openid_nonce_expiry_covers_positive_clock_skew() {
         let now = 1_750_000_000;
         // 2025-06-15T17:50:40Z is 240s ahead of 17:46:40Z (within 300s skew window)
-        let skewed_nonce = "2025-06-15T17:50:40Zskew";
-        let nonce_ts = parse_openid_nonce_timestamp(skewed_nonce).unwrap();
-        let expires_at = openid_nonce_expires_at(now, skewed_nonce);
-        assert!(expires_at > nonce_ts + OPENID_NONCE_WINDOW_SECS);
+        let skewed_sample = "2025-06-15T17:50:40Zskew";
+        let parsed_ts = parse_openid_nonce_timestamp(skewed_sample).unwrap();
+        let expires_at = openid_nonce_expires_at(now, skewed_sample);
+        assert!(expires_at > parsed_ts + OPENID_NONCE_WINDOW_SECS);
     }
 
     #[test]
