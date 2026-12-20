@@ -59,6 +59,7 @@ jobs:
           tags: |
             ${{ steps.meta.outputs.image }}:latest
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -121,19 +122,19 @@ jobs:
             }
 
             if (-not $skipLogin) {
-              $psi = New-Object System.Diagnostics.ProcessStartInfo
-              $psi.FileName = "wsl.exe"
-              $psi.Arguments = "-d $($env:DEPLOY_WSL_DISTRO) -- docker login ghcr.io -u $($env:GHCR_USER) --password-stdin"
-              $psi.RedirectStandardInput = $true
-              $psi.UseShellExecute = $false
-              $proc = [System.Diagnostics.Process]::Start($psi)
-              $bytes = [System.Text.Encoding]::UTF8.GetBytes($env:GHCR_TOKEN.Trim() + "`n")
-              $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-              $proc.StandardInput.BaseStream.Flush()
-              $proc.StandardInput.Close()
-              $proc.WaitForExit()
-              if ($proc.ExitCode -ne 0) {
-                throw "docker login in WSL failed (exit $($proc.ExitCode))"
+              $prevWslEnv = $env:WSLENV
+              $env:WSLENV = if ([string]::IsNullOrWhiteSpace($prevWslEnv)) {
+                "GHCR_USER/u:GHCR_TOKEN/u"
+              } else {
+                "$($prevWslEnv.TrimEnd(':')):GHCR_USER/u:GHCR_TOKEN/u"
+              }
+              try {
+                wsl.exe -d $env:DEPLOY_WSL_DISTRO --exec sh -c 'printf ''%s'' \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$GHCR_USER\" --password-stdin'
+                if ($LASTEXITCODE -ne 0) {
+                  throw "docker login in WSL failed (exit $LASTEXITCODE)"
+                }
+              } finally {
+                $env:WSLENV = $prevWslEnv
               }
             }
           } else {
@@ -144,9 +145,24 @@ jobs:
             if ($LASTEXITCODE -eq 0) {
               Write-Host "Image is publicly readable; skipping GHCR login."
             } else {
-              $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
-              if ($LASTEXITCODE -ne 0) {
-                throw "docker login failed (exit $LASTEXITCODE)"
+              $prevInputEnc = $null
+              $prevOutputEnc = $OutputEncoding
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              try {
+                try {
+                  $prevInputEnc = [Console]::InputEncoding
+                  [Console]::InputEncoding = $utf8NoBom
+                } catch {}
+                $OutputEncoding = $utf8NoBom
+                $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
+                if ($LASTEXITCODE -ne 0) {
+                  throw "docker login failed (exit $LASTEXITCODE)"
+                }
+              } finally {
+                if ($null -ne $prevInputEnc) {
+                  try { [Console]::InputEncoding = $prevInputEnc } catch {}
+                }
+                $OutputEncoding = $prevOutputEnc
               }
             }
           }
