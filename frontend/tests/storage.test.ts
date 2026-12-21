@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AccountPrefs } from '../src/utils/storage.ts';
-import { exportAccountPrefsJson, MAX_IMPORT_JSON_BYTES, parseImportedAccountPrefs } from '../src/utils/storage.ts';
+import {
+  buildHiddenUndoPrefs,
+  exportAccountPrefsJson,
+  MAX_IMPORT_JSON_BYTES,
+  parseImportedAccountPrefs,
+} from '../src/utils/storage.ts';
 
 test('exportAccountPrefsJson round-trips through parseImportedAccountPrefs', () => {
   const prefs: AccountPrefs = { bookmarks: [1, 2, 3], hidden: [4, 5] };
@@ -52,4 +57,15 @@ test('parseImportedAccountPrefs requires bookmarks or hidden to be arrays', () =
 test('parseImportedAccountPrefs rejects oversized payloads beyond MAX_IMPORT_JSON_BYTES', () => {
   const huge = JSON.stringify({ bookmarks: [1, 2, 3], hidden: [], pad: 'x'.repeat(MAX_IMPORT_JSON_BYTES) });
   assert.equal(parseImportedAccountPrefs(huge), null);
+});
+
+test('buildHiddenUndoPrefs preserves bookmarks added after the hide', () => {
+  // User hides app 620 when bookmarks were [1]; later bookmarks app 2 before clicking Undo.
+  const latestBookmarks = new Set([1, 2]);
+  const currentHidden = new Set([620, 730]);
+
+  const restored = buildHiddenUndoPrefs(latestBookmarks, currentHidden, 620);
+
+  assert.deepEqual(restored.bookmarks, [1, 2]);
+  assert.deepEqual(restored.hidden, [730]);
 });

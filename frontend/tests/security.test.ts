@@ -116,6 +116,14 @@ test('resolveAuthErrorMessage maps allowlisted codes and blocks phishing text in
     resolveAuthErrorMessage('Your account is locked! Visit https://evil.example'),
     'Steam 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.',
   );
+  // Prototype keys must not leak non-string Object.prototype members into UI state.
+  for (const protoKey of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(
+      resolveAuthErrorMessage(protoKey),
+      'Steam 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.',
+      `prototype key ${protoKey} must use fallback message`,
+    );
+  }
 });
 
 test('buildGamesCsv neutralizes formula injection and sanitizes store URL', () => {

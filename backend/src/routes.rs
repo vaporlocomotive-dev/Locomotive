@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
@@ -95,6 +95,9 @@ pub fn api_router(state: AppState) -> Router {
             "/api/metacritic/jobs/{job_id}/events",
             get(stream_metacritic_job),
         )
+        .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
 }
@@ -219,7 +222,8 @@ async fn security_headers_middleware(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let is_api_path = request.uri().path().starts_with("/api/");
+    let path = request.uri().path();
+    let is_api_path = path == "/api" || path.starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -283,7 +287,7 @@ pub fn build_app(state: AppState) -> Router {
             config.frontend_dist_dir.display()
         );
         let static_service =
-            ServeDir::new(&config.frontend_dist_dir).not_found_service(ServeFile::new(dist_index));
+            ServeDir::new(&config.frontend_dist_dir).fallback(ServeFile::new(dist_index));
         app = app.fallback_service(static_service);
     }
 
@@ -292,6 +296,10 @@ pub fn build_app(state: AppState) -> Router {
         security_headers_middleware,
     ))
     .layer(TraceLayer::new_for_http())
+}
+
+async fn api_not_found() -> AppError {
+    AppError::NotFound("요청한 API 경로를 찾을 수 없습니다.".to_string())
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
@@ -1965,6 +1973,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_api_route_returns_json_404_instead_of_spa_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("locomotive-unknown-api-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dist dir");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><body>Locomotive SPA</body></html>",
+        )
+        .expect("write dummy index.html");
+
+        let config = Arc::new(AppConfig {
+            app_env: Some("production".to_string()),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3001,
+            public_url: "https://vaporlocomotive.dev".to_string(),
+            steam_api_key: None,
+            session_secret: INTEGRATION_TEST_SECRET.to_string(),
+            database_path: ":memory:".to_string(),
+            frontend_dist_dir: dir.clone(),
+        });
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let app = build_app(AppState {
+            config,
+            db,
+            steam: SteamClient::new(None),
+            jobs: MetacriticJobManager::new(),
+        });
+
+        for uri in ["/api/does-not-exist", "/api", "/api/"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = response_text(resp).await;
+
+            assert_eq!(status, StatusCode::NOT_FOUND, "uri {uri}");
+            assert_eq!(
+                headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "uri {uri}"
+            );
+            assert!(
+                !body.contains("Locomotive SPA"),
+                "API 404 must not serve the SPA index for {uri}"
+            );
+            let json: Value = serde_json::from_str(&body).expect("parse 404 json");
+            assert_eq!(json["error"]["code"], "NOT_FOUND", "uri {uri}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn static_fallback_serves_index_with_security_headers() {
         let dir = std::env::temp_dir().join(format!(
             "locomotive-static-headers-{}",
@@ -1996,6 +2060,7 @@ mod tests {
         });
 
         let resp = app
+            .clone()
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -2003,10 +2068,28 @@ mod tests {
         let status = resp.status();
         let headers = resp.headers().clone();
         let body = response_text(resp).await;
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Locomotive SPA"));
+
+        let deep_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/some/client/route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let deep_status = deep_resp.status();
+        let deep_body = response_text(deep_resp).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            deep_status,
+            StatusCode::OK,
+            "SPA fallback deep links must return 200 with index.html"
+        );
+        assert!(deep_body.contains("Locomotive SPA"));
         let csp = headers
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok())
