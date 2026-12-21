@@ -38,6 +38,11 @@ updates:
       docker-dependencies:
         patterns:
           - "*"
+    ignore:
+      # Keep Dockerfile on LTS node:24-slim (avoid odd non-LTS node:25-slim; PR CI has no Docker build job)
+      - dependency-name: "node"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "github-actions"
     directory: "/"
