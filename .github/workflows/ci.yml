@@ -15,50 +15,74 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  self-hosted-check:
-    name: Check Self-Hosted Runner Availability
-    if: >-
-      github.repository == 'vaporlocomotive-dev/Locomotive' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+  pick-runner:
+    name: Select Runner
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      available: ${{ steps.check.outputs.available }}
+      runner: ${{ steps.pick.outputs.runner }}
+      vivo_available: ${{ steps.pick.outputs.vivo_available }}
     steps:
-      - name: Check vivo-locomotive online status
-        id: check
+      - name: Pick self-hosted runners on trusted main runs (fallback to ubuntu-latest)
+        id: pick
         env:
-          RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
           FALLBACK_TOKEN: ${{ github.token }}
+          ORG_NAME: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
         run: |
-          echo 'available=false' >> "$GITHUB_OUTPUT"
-          TOKEN="${RUNNER_CHECK_TOKEN:-$FALLBACK_TOKEN}"
+          echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          echo 'vivo_available=false' >> "$GITHUB_OUTPUT"
+
+          # Pull requests and any non-main/non-canonical-repo events never target self-hosted runners.
+          if [ "$GITHUB_REPOSITORY" != "vaporlocomotive-dev/Locomotive" ] || [ "$GITHUB_REF" != "refs/heads/main" ] || { [ "$GITHUB_EVENT_NAME" != "push" ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; }; then
+            echo "Not a trusted main push/workflow_dispatch in vaporlocomotive-dev/Locomotive; using ubuntu-latest and skipping Windows self-hosted."
+            exit 0
+          fi
+
+          # Org-level main-pc-isolated Linux runner for backend/frontend.
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest for backend/frontend"
+          elif response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/orgs/${ORG_NAME}/actions/runners?per_page=100"); then
+            online=$(printf '%s' "$response" \
+              | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) as $l | ($l | index("main-pc")) and ($l | index("isolated"))))] | length' 2>/dev/null || echo 0)
+            echo "main-pc isolated online runners: ${online:-0}"
+            if [ "${online:-0}" -gt 0 ]; then
+              echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::warning::Failed to query org runners for ${ORG_NAME}; falling back to ubuntu-latest"
+          fi
+
+          # Repo-level vivo-locomotive Windows runner for the optional Windows job.
+          TOKEN="${GH_TOKEN:-$FALLBACK_TOKEN}"
           if [ -z "$TOKEN" ]; then
-            echo "::warning::No token available to query self-hosted runners; skipping Windows self-hosted job."
+            echo "::warning::No token available to query repository runners; skipping Windows self-hosted job."
             exit 0
           fi
           if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $TOKEN" \
             "https://api.github.com/repos/${REPO}/actions/runners?per_page=100"); then
-            online=$(printf '%s' "$response" \
+            vivo=$(printf '%s' "$response" \
               | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("self-hosted")) and ($l | index("windows")) and ($l | index("x64")) and ($l | index("vivo")) and ($l | index("locomotive"))))] | length' 2>/dev/null || echo 0)
+            echo "vivo-locomotive online runners: ${vivo:-0}"
+            if [ "${vivo:-0}" -gt 0 ]; then
+              echo 'vivo_available=true' >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::vivo-locomotive is offline or unavailable; skipping Windows self-hosted job."
+            fi
           else
-            echo "::warning::Failed to query self-hosted runners for ${REPO}; skipping Windows self-hosted job."
-            online=0
-          fi
-          echo "vivo-locomotive online runners: ${online:-0}"
-          if [ "${online:-0}" -gt 0 ]; then
-            echo 'available=true' >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::vivo-locomotive is offline or unavailable; skipping Windows self-hosted job."
+            echo "::warning::Failed to query repository runners for ${REPO}; skipping Windows self-hosted job."
           fi
 
   backend:
     name: Rust Backend (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 20
     defaults:
       run:
@@ -67,6 +91,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Ensure rustup (for minimal self-hosted runners)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf --retry 3 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
@@ -79,7 +109,8 @@ jobs:
 
   frontend:
     name: Frontend (test, tsc, build)
-    runs-on: ubuntu-latest
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 15
     defaults:
       run:
@@ -100,9 +131,9 @@ jobs:
 
   windows-self-hosted:
     name: Windows Self-Hosted (Rust fmt, frontend test/tsc/build)
-    needs: self-hosted-check
+    needs: pick-runner
     if: >-
-      needs.self-hosted-check.outputs.available == 'true' &&
+      needs.pick-runner.outputs.vivo_available == 'true' &&
       github.repository == 'vaporlocomotive-dev/Locomotive' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
