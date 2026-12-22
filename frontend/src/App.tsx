@@ -39,6 +39,7 @@ import {
   buildGamesMarkdown,
   filterAndSortGames,
   pickTreasureGame,
+  RESET_BACKLOG_FILTERS,
   type PlatformFilter,
   type PriceFilter,
   type ScoreTierFilter,
@@ -427,16 +428,17 @@ export function App() {
         );
 
         if (!preserveUiFilters) {
-          setBucketFilter('all');
-          setSearchQuery('');
-          setSelectedGenre('');
-          setPriceFilter('all');
-          setPlatformFilter('all');
-          setScoreTierFilter('all');
-          setOnlyWithScore(false);
-          setOnlyMustPlay(false);
-          setOnlyBookmarked(false);
-          setShowHidden(false);
+          setBucketFilter(RESET_BACKLOG_FILTERS.bucketFilter);
+          setSearchQuery(RESET_BACKLOG_FILTERS.searchQuery);
+          setSelectedGenre(RESET_BACKLOG_FILTERS.selectedGenre);
+          setPriceFilter(RESET_BACKLOG_FILTERS.priceFilter);
+          setPlatformFilter(RESET_BACKLOG_FILTERS.platformFilter);
+          setScoreTierFilter(RESET_BACKLOG_FILTERS.scoreTierFilter);
+          setOnlyWithScore(RESET_BACKLOG_FILTERS.onlyWithScore);
+          setOnlyMustPlay(RESET_BACKLOG_FILTERS.onlyMustPlay);
+          setOnlyHiddenGems(RESET_BACKLOG_FILTERS.onlyHiddenGems);
+          setOnlyBookmarked(RESET_BACKLOG_FILTERS.onlyBookmarked);
+          setShowHidden(RESET_BACKLOG_FILTERS.showHidden);
         }
 
         if (data.pending_app_ids.length > 0) {
@@ -864,17 +866,17 @@ export function App() {
   };
 
   const handleResetFilters = () => {
-    setBucketFilter('all');
-    setSearchQuery('');
-    setSelectedGenre('');
-    setPriceFilter('all');
-    setPlatformFilter('all');
-    setScoreTierFilter('all');
-    setOnlyWithScore(false);
-    setOnlyMustPlay(false);
-    setOnlyHiddenGems(false);
-    setOnlyBookmarked(false);
-    setShowHidden(false);
+    setBucketFilter(RESET_BACKLOG_FILTERS.bucketFilter);
+    setSearchQuery(RESET_BACKLOG_FILTERS.searchQuery);
+    setSelectedGenre(RESET_BACKLOG_FILTERS.selectedGenre);
+    setPriceFilter(RESET_BACKLOG_FILTERS.priceFilter);
+    setPlatformFilter(RESET_BACKLOG_FILTERS.platformFilter);
+    setScoreTierFilter(RESET_BACKLOG_FILTERS.scoreTierFilter);
+    setOnlyWithScore(RESET_BACKLOG_FILTERS.onlyWithScore);
+    setOnlyMustPlay(RESET_BACKLOG_FILTERS.onlyMustPlay);
+    setOnlyHiddenGems(RESET_BACKLOG_FILTERS.onlyHiddenGems);
+    setOnlyBookmarked(RESET_BACKLOG_FILTERS.onlyBookmarked);
+    setShowHidden(RESET_BACKLOG_FILTERS.showHidden);
   };
 
   const handleSelectRecentProfile = (profile: RecentProfile) => {

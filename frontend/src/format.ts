@@ -58,3 +58,12 @@ export function formatDormantBadge(dormantDays = 365, short = false): string {
   const label = dormantDays % 365 === 0 ? `${dormantDays / 365}년+` : `${dormantDays}일+`;
   return short ? label : `${label} 미접속`;
 }
+
+export function formatUnderLimitLabel(maxPlaytimeMins: number): string {
+  if (maxPlaytimeMins === 0) {
+    return '0분 (미플레이 전용)';
+  }
+  return maxPlaytimeMins === 60
+    ? '1시간 이하 (1~60분)'
+    : `${maxPlaytimeMins}분 이하 (1~${maxPlaytimeMins}분)`;
+}

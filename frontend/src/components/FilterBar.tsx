@@ -16,8 +16,14 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { formatUnderLimitLabel } from '../format';
 import type { BacklogCriteria, BucketFilter, SortOption, ViewMode } from '../types';
-import type { PlatformFilter, PriceFilter, ScoreTierFilter } from '../utils/games';
+import {
+  normalizeBacklogCriteria,
+  type PlatformFilter,
+  type PriceFilter,
+  type ScoreTierFilter,
+} from '../utils/games';
 
 interface FilterBarProps {
   bucketFilter: BucketFilter;
@@ -150,16 +156,11 @@ export function FilterBar({
   };
 
   const handleSubmitCriteria = () => {
-    const mins = Math.max(0, Math.min(600, Number(draftPlaytime) || 0));
-    const days = Math.max(30, Math.min(3650, Number(draftDormantDays) || 365));
-    onApplyCriteria({ max_playtime_mins: mins, dormant_days: days });
+    onApplyCriteria(normalizeBacklogCriteria(draftPlaytime, draftDormantDays));
     setCriteriaOpen(false);
   };
 
-  const underLimitLabel =
-    criteria.max_playtime_mins === 60
-      ? '1시간 이하 (1~60분)'
-      : `${criteria.max_playtime_mins}분 이하 (1~${criteria.max_playtime_mins}분)`;
+  const underLimitLabel = formatUnderLimitLabel(criteria.max_playtime_mins);
   const dormantLabel =
     criteria.dormant_days === 365
       ? '1년 이상 미접속'

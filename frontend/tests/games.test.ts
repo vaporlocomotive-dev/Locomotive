@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../src/format.ts';
-import type { BacklogGame } from '../src/types.ts';
+import {
+  formatDormantBadge,
+  formatLastPlayed,
+  formatPlaytime,
+  formatUnderLimitLabel,
+} from '../src/format.ts';
+import type { BacklogGame } from '../types.ts';
 import {
   buildGamesCsv,
   buildGamesMarkdown,
@@ -9,7 +14,9 @@ import {
   computeLibraryInsights,
   computeTreasureScore,
   filterAndSortGames,
+  normalizeBacklogCriteria,
   pickTreasureGame,
+  RESET_BACKLOG_FILTERS,
   shouldActivateCardOnKeyDown,
   type GameFilterOptions,
 } from '../src/utils/games.ts';
@@ -384,4 +391,42 @@ test('shouldActivateCardOnKeyDown ignores bubbled key events from nested control
     shouldActivateCardOnKeyDown({ key: ' ', target: nestedButton, currentTarget: card }),
     false,
   );
+});
+
+test('normalizeBacklogCriteria rounds decimals and clamps invalid bounds', () => {
+  assert.deepEqual(normalizeBacklogCriteria('45.7', '180.5'), {
+    max_playtime_mins: 46,
+    dormant_days: 181,
+  });
+  assert.deepEqual(normalizeBacklogCriteria('999', '0'), {
+    max_playtime_mins: 600,
+    dormant_days: 30,
+  });
+  assert.deepEqual(normalizeBacklogCriteria('-5', '-10'), {
+    max_playtime_mins: 0,
+    dormant_days: 30,
+  });
+  assert.deepEqual(normalizeBacklogCriteria('', ''), {
+    max_playtime_mins: 0,
+    dormant_days: 365,
+  });
+  assert.deepEqual(normalizeBacklogCriteria('abc', 'xyz'), {
+    max_playtime_mins: 0,
+    dormant_days: 365,
+  });
+});
+
+test('formatUnderLimitLabel handles zero, default 60, and custom minutes', () => {
+  assert.equal(formatUnderLimitLabel(0), '0분 (미플레이 전용)');
+  assert.equal(formatUnderLimitLabel(60), '1시간 이하 (1~60분)');
+  assert.equal(formatUnderLimitLabel(120), '120분 이하 (1~120분)');
+});
+
+test('RESET_BACKLOG_FILTERS clears onlyHiddenGems alongside all other filters', () => {
+  assert.equal(RESET_BACKLOG_FILTERS.onlyHiddenGems, false);
+  assert.equal(RESET_BACKLOG_FILTERS.bucketFilter, 'all');
+  assert.equal(RESET_BACKLOG_FILTERS.onlyMustPlay, false);
+  assert.equal(RESET_BACKLOG_FILTERS.onlyWithScore, false);
+  assert.equal(RESET_BACKLOG_FILTERS.onlyBookmarked, false);
+  assert.equal(RESET_BACKLOG_FILTERS.showHidden, false);
 });
