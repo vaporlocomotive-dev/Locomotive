@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -20,37 +21,62 @@ jobs:
     timeout-minutes: 5
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
+      vivo_available: ${{ steps.pick.outputs.vivo_available }}
     steps:
-      - name: Pick main-pc runner on main push (fallback to ubuntu-latest)
+      - name: Pick self-hosted runners on trusted main runs (fallback to ubuntu-latest)
         id: pick
         env:
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          FALLBACK_TOKEN: ${{ github.token }}
           ORG_NAME: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != "push" ] || [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          echo 'vivo_available=false' >> "$GITHUB_OUTPUT"
+
+          # Pull requests and any non-main/non-canonical-repo events never target self-hosted runners.
+          if [ "$GITHUB_REPOSITORY" != "vaporlocomotive-dev/Locomotive" ] || [ "$GITHUB_REF" != "refs/heads/main" ] || { [ "$GITHUB_EVENT_NAME" != "push" ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; }; then
+            echo "Not a trusted main push/workflow_dispatch in vaporlocomotive-dev/Locomotive; using ubuntu-latest and skipping Windows self-hosted."
             exit 0
           fi
+
+          # Org-level main-pc-isolated Linux runner for backend/frontend.
           if [ -z "$GH_TOKEN" ]; then
-            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
-            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest for backend/frontend"
+          elif response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/orgs/${ORG_NAME}/actions/runners?per_page=100"); then
             online=$(printf '%s' "$response" \
               | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) as $l | ($l | index("main-pc")) and ($l | index("isolated"))))] | length' 2>/dev/null || echo 0)
+            echo "main-pc isolated online runners: ${online:-0}"
+            if [ "${online:-0}" -gt 0 ]; then
+              echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+            fi
           else
-            echo "::warning::Failed to query runners for org ${ORG_NAME}; falling back to ubuntu-latest"
-            online=0
+            echo "::warning::Failed to query org runners for ${ORG_NAME}; falling back to ubuntu-latest"
           fi
-          echo "main-pc isolated online runners: ${online:-0}"
-          if [ "${online:-0}" -gt 0 ]; then
-            echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+
+          # Repo-level vivo-locomotive Windows runner for the optional Windows job.
+          TOKEN="${GH_TOKEN:-$FALLBACK_TOKEN}"
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::No token available to query repository runners; skipping Windows self-hosted job."
+            exit 0
+          fi
+          if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            "https://api.github.com/repos/${REPO}/actions/runners?per_page=100"); then
+            vivo=$(printf '%s' "$response" \
+              | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("self-hosted")) and ($l | index("windows")) and ($l | index("x64")) and ($l | index("vivo")) and ($l | index("locomotive"))))] | length' 2>/dev/null || echo 0)
+            echo "vivo-locomotive online runners: ${vivo:-0}"
+            if [ "${vivo:-0}" -gt 0 ]; then
+              echo 'vivo_available=true' >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::vivo-locomotive is offline or unavailable; skipping Windows self-hosted job."
+            fi
           else
-            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            echo "::warning::Failed to query repository runners for ${REPO}; skipping Windows self-hosted job."
           fi
 
   backend:
@@ -102,3 +128,64 @@ jobs:
       - run: npm test
       - run: npx tsc --noEmit
       - run: npm run build
+
+  windows-self-hosted:
+    name: Windows Self-Hosted (Rust fmt, frontend test/tsc/build)
+    needs: pick-runner
+    if: >-
+      needs.pick-runner.outputs.vivo_available == 'true' &&
+      github.repository == 'vaporlocomotive-dev/Locomotive' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, Windows, X64, vivo, locomotive]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner preflight (Windows)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Runner: $env:RUNNER_NAME"
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path -LiteralPath $cargoBin) {
+            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding ascii -Append
+            $env:Path = "$cargoBin;$env:Path"
+            Write-Host "Using existing Cargo bin: $cargoBin"
+          }
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+
+      - name: Rust format check (Windows)
+        shell: powershell
+        working-directory: backend
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend test, tsc, build (Windows)
+        shell: powershell
+        working-directory: frontend
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
