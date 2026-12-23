@@ -6,7 +6,7 @@ import {
   formatPlaytime,
   formatUnderLimitLabel,
 } from '../src/format.ts';
-import type { BacklogGame } from '../types.ts';
+import type { BacklogGame } from '../src/types.ts';
 import {
   buildGamesCsv,
   buildGamesMarkdown,
@@ -417,7 +417,7 @@ test('normalizeBacklogCriteria rounds decimals and clamps invalid bounds', () =>
 });
 
 test('formatUnderLimitLabel handles zero, default 60, and custom minutes', () => {
-  assert.equal(formatUnderLimitLabel(0), '0분 (미플레이 전용)');
+  assert.equal(formatUnderLimitLabel(0), '0분 (초반 플레이 제외)');
   assert.equal(formatUnderLimitLabel(60), '1시간 이하 (1~60분)');
   assert.equal(formatUnderLimitLabel(120), '120분 이하 (1~120분)');
 });

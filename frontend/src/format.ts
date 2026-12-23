@@ -61,7 +61,7 @@ export function formatDormantBadge(dormantDays = 365, short = false): string {
 
 export function formatUnderLimitLabel(maxPlaytimeMins: number): string {
   if (maxPlaytimeMins === 0) {
-    return '0분 (미플레이 전용)';
+    return '0분 (초반 플레이 제외)';
   }
   return maxPlaytimeMins === 60
     ? '1시간 이하 (1~60분)'
