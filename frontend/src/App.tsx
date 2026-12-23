@@ -44,6 +44,7 @@ import {
   type ScoreTierFilter,
 } from './utils/games';
 import {
+  buildHiddenUndoPrefs,
   exportAccountPrefsJson,
   loadAccountPrefs,
   loadRecentProfiles,
@@ -91,6 +92,8 @@ export function App() {
   // Per-account bookmarks & hidden games
   const [bookmarkedIds, setBookmarkedIds] = useState<Set<number>>(() => new Set());
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(() => new Set());
+  const bookmarkedIdsRef = useRef(bookmarkedIds);
+  const hiddenIdsRef = useRef(hiddenIds);
 
   // SSE streaming & concurrency guards
   const streamCleanupRef = useRef<(() => void) | null>(null);
@@ -392,6 +395,7 @@ export function App() {
 
       setLoadingBacklog(true);
       setErrorState(null);
+      setToast(null);
       setLastQuery(params);
       setDetailAppId(null);
       setTreasureModalOpen(false);
@@ -406,8 +410,12 @@ export function App() {
 
         setBacklog(data);
         const prefs = loadAccountPrefs(data.player.steam_id);
-        setBookmarkedIds(new Set(prefs.bookmarks));
-        setHiddenIds(new Set(prefs.hidden));
+        const nextBookmarks = new Set(prefs.bookmarks);
+        const nextHidden = new Set(prefs.hidden);
+        bookmarkedIdsRef.current = nextBookmarks;
+        hiddenIdsRef.current = nextHidden;
+        setBookmarkedIds(nextBookmarks);
+        setHiddenIds(nextHidden);
 
         setRecentProfiles(
           saveRecentProfile({
@@ -569,58 +577,61 @@ export function App() {
   const toggleBookmark = useCallback(
     (appId: number) => {
       const gameName = backlog?.games.find((g) => g.app_id === appId)?.name ?? '게임';
-      setBookmarkedIds((prev) => {
-        const next = new Set(prev);
-        const added = !next.has(appId);
-        if (added) {
-          next.add(appId);
-        } else {
-          next.delete(appId);
-        }
-        persistPrefs(next, hiddenIds);
-        setToast({
-          message: added
-            ? `'${gameName}'을(를) 보물함에 담았습니다.`
-            : `'${gameName}'을(를) 보물함에서 제거했습니다.`,
-        });
-        return next;
+      const next = new Set(bookmarkedIdsRef.current);
+      const added = !next.has(appId);
+      if (added) {
+        next.add(appId);
+      } else {
+        next.delete(appId);
+      }
+      bookmarkedIdsRef.current = next;
+      setBookmarkedIds(next);
+      persistPrefs(next, hiddenIdsRef.current);
+      setToast({
+        message: added
+          ? `'${gameName}'을(를) 보물함에 담았습니다.`
+          : `'${gameName}'을(를) 보물함에서 제거했습니다.`,
       });
     },
-    [backlog?.games, hiddenIds, persistPrefs],
+    [backlog?.games, persistPrefs],
   );
 
   const toggleHidden = useCallback(
     (appId: number) => {
       const gameName = backlog?.games.find((g) => g.app_id === appId)?.name ?? '게임';
-      setHiddenIds((prev) => {
-        const next = new Set(prev);
-        const hid = !next.has(appId);
-        if (hid) {
-          next.add(appId);
-        } else {
-          next.delete(appId);
-        }
-        persistPrefs(bookmarkedIds, next);
-        if (hid) {
-          setToast({
-            message: `'${gameName}'을(를) 목록에서 숨겼습니다.`,
-            undoLabel: '실행 취소',
-            onUndo: () => {
-              setHiddenIds((curr) => {
-                const restored = new Set(curr);
-                restored.delete(appId);
-                persistPrefs(bookmarkedIds, restored);
-                return restored;
-              });
-            },
-          });
-        } else {
-          setToast({ message: `'${gameName}' 숨김을 해제했습니다.` });
-        }
-        return next;
-      });
+      const next = new Set(hiddenIdsRef.current);
+      const hid = !next.has(appId);
+      if (hid) {
+        next.add(appId);
+      } else {
+        next.delete(appId);
+      }
+      hiddenIdsRef.current = next;
+      setHiddenIds(next);
+      persistPrefs(bookmarkedIdsRef.current, next);
+      if (hid) {
+        setToast({
+          message: `'${gameName}'을(를) 목록에서 숨겼습니다.`,
+          undoLabel: '실행 취소',
+          onUndo: () => {
+            const restoredPrefs = buildHiddenUndoPrefs(
+              bookmarkedIdsRef.current,
+              hiddenIdsRef.current,
+              appId,
+            );
+            const restoredHidden = new Set(restoredPrefs.hidden);
+            hiddenIdsRef.current = restoredHidden;
+            setHiddenIds(restoredHidden);
+            if (backlog) {
+              saveAccountPrefs(backlog.player.steam_id, restoredPrefs);
+            }
+          },
+        });
+      } else {
+        setToast({ message: `'${gameName}' 숨김을 해제했습니다.` });
+      }
     },
-    [backlog?.games, bookmarkedIds, persistPrefs],
+    [backlog, persistPrefs],
   );
 
   const handleApplyCriteria = (nextCriteria: BacklogCriteria) => {
@@ -814,8 +825,12 @@ export function App() {
       setToast({ message: '유효한 보물함 JSON 백업 파일이 아닙니다.' });
       return;
     }
-    setBookmarkedIds(new Set(imported.bookmarks));
-    setHiddenIds(new Set(imported.hidden));
+    const importedBookmarks = new Set(imported.bookmarks);
+    const importedHidden = new Set(imported.hidden);
+    bookmarkedIdsRef.current = importedBookmarks;
+    hiddenIdsRef.current = importedHidden;
+    setBookmarkedIds(importedBookmarks);
+    setHiddenIds(importedHidden);
     if (backlog) saveAccountPrefs(backlog.player.steam_id, imported);
     setToast({
       message: `보물함 복원 완료: 보물함 ${imported.bookmarks.length}개, 숨김 ${imported.hidden.length}개.`,
@@ -827,6 +842,7 @@ export function App() {
     stopActiveStream();
     setBacklog(null);
     setErrorState(null);
+    setToast(null);
     setLastQuery(null);
     setDetailAppId(null);
     setTreasureModalOpen(false);
@@ -840,6 +856,7 @@ export function App() {
     setAuthenticated(false);
     setBacklog(null);
     setErrorState(null);
+    setToast(null);
     setLastQuery(null);
     setDetailAppId(null);
     setTreasureModalOpen(false);

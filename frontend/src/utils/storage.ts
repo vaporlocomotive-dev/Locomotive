@@ -61,6 +61,19 @@ export function saveAccountPrefs(steamId: string, prefs: AccountPrefs): void {
   }
 }
 
+export function buildHiddenUndoPrefs(
+  latestBookmarks: ReadonlySet<number>,
+  currentHidden: ReadonlySet<number>,
+  appId: number,
+): AccountPrefs {
+  const hidden = new Set(currentHidden);
+  hidden.delete(appId);
+  return {
+    bookmarks: Array.from(latestBookmarks),
+    hidden: Array.from(hidden),
+  };
+}
+
 export function loadRecentProfiles(): RecentProfile[] {
   const storage = getStorage();
   if (!storage) return [];

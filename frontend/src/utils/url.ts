@@ -106,5 +106,8 @@ export function resolveAuthErrorMessage(code: string | null | undefined): string
   if (!code) return null;
   const normalized = code.trim().toLowerCase();
   if (!normalized) return null;
-  return AUTH_ERROR_MESSAGES[normalized] ?? 'Steam 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.';
+  const message = Object.hasOwn(AUTH_ERROR_MESSAGES, normalized)
+    ? AUTH_ERROR_MESSAGES[normalized]
+    : undefined;
+  return message ?? 'Steam 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.';
 }
