@@ -1,6 +1,7 @@
 import { Bookmark, Clock, ExternalLink, Eye, EyeOff, History, Play } from 'lucide-react';
 import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogCriteria, BacklogGame } from '../types';
+import { shouldActivateCardOnKeyDown } from '../utils/games';
 import { sanitizeSteamLaunchUrl, sanitizeSteamStoreUrl } from '../utils/url';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
@@ -46,7 +47,7 @@ export function GameCard({
       tabIndex={0}
       onClick={() => onOpenDetail(game)}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+        if (shouldActivateCardOnKeyDown(e)) {
           e.preventDefault();
           onOpenDetail(game);
         }

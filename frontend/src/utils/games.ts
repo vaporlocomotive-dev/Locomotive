@@ -515,3 +515,12 @@ export function buildGamesMarkdown(games: BacklogGame[], personaName: string): s
 
   return lines.join('\n');
 }
+
+export function shouldActivateCardOnKeyDown(event: {
+  key: string;
+  target: unknown;
+  currentTarget: unknown;
+}): boolean {
+  if (event.target !== event.currentTarget) return false;
+  return event.key === 'Enter' || event.key === ' ';
+}

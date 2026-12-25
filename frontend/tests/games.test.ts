@@ -10,6 +10,7 @@ import {
   computeTreasureScore,
   filterAndSortGames,
   pickTreasureGame,
+  shouldActivateCardOnKeyDown,
   type GameFilterOptions,
 } from '../src/utils/games.ts';
 
@@ -366,4 +367,21 @@ test('formatDormantBadge formats year multiples and custom day counts', () => {
   assert.equal(formatDormantBadge(365, true), '1년+');
   assert.equal(formatDormantBadge(180, false), '180일+ 미접속');
   assert.equal(formatDormantBadge(730, true), '2년+');
+});
+
+test('shouldActivateCardOnKeyDown ignores bubbled key events from nested controls', () => {
+  const card = { id: 'card' };
+  const nestedButton = { id: 'bookmark-btn' };
+
+  assert.equal(shouldActivateCardOnKeyDown({ key: 'Enter', target: card, currentTarget: card }), true);
+  assert.equal(shouldActivateCardOnKeyDown({ key: ' ', target: card, currentTarget: card }), true);
+  assert.equal(shouldActivateCardOnKeyDown({ key: 'Escape', target: card, currentTarget: card }), false);
+  assert.equal(
+    shouldActivateCardOnKeyDown({ key: 'Enter', target: nestedButton, currentTarget: card }),
+    false,
+  );
+  assert.equal(
+    shouldActivateCardOnKeyDown({ key: ' ', target: nestedButton, currentTarget: card }),
+    false,
+  );
 });
