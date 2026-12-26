@@ -1,5 +1,11 @@
 import { formatLastPlayed, formatPlaytime } from '../format.ts';
-import type { BacklogGame, BucketFilter, Platforms, SortOption } from '../types.ts';
+import type {
+  BacklogCriteria,
+  BacklogGame,
+  BucketFilter,
+  Platforms,
+  SortOption,
+} from '../types.ts';
 import { sanitizeSteamStoreUrl } from './url.ts';
 
 export type PriceFilter = 'all' | 'paid' | 'free' | 'discounted';
@@ -27,6 +33,42 @@ export interface GameFilterOptions {
   onlyHiddenGems: boolean;
   sortBy: SortOption;
   maxPlaytimeMins?: number;
+}
+
+export const RESET_BACKLOG_FILTERS = {
+  bucketFilter: 'all' as BucketFilter,
+  searchQuery: '',
+  selectedGenre: '',
+  priceFilter: 'all' as PriceFilter,
+  platformFilter: 'all' as PlatformFilter,
+  scoreTierFilter: 'all' as ScoreTierFilter,
+  onlyWithScore: false,
+  onlyMustPlay: false,
+  onlyHiddenGems: false,
+  onlyBookmarked: false,
+  showHidden: false,
+};
+
+export function normalizeBacklogCriteria(
+  rawPlaytimeMins: string,
+  rawDormantDays: string,
+): BacklogCriteria {
+  const trimmedMins = rawPlaytimeMins.trim();
+  const parsedMins = trimmedMins === '' ? NaN : Number(trimmedMins);
+  const maxPlaytimeMins = Number.isFinite(parsedMins)
+    ? Math.max(0, Math.min(600, Math.round(parsedMins)))
+    : 0;
+
+  const trimmedDays = rawDormantDays.trim();
+  const parsedDays = trimmedDays === '' ? NaN : Number(trimmedDays);
+  const dormantDays = Number.isFinite(parsedDays)
+    ? Math.max(30, Math.min(3650, Math.round(parsedDays)))
+    : 365;
+
+  return {
+    max_playtime_mins: maxPlaytimeMins,
+    dormant_days: dormantDays,
+  };
 }
 
 export interface GenreInsight {

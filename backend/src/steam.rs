@@ -588,7 +588,8 @@ pub fn parse_appdetails_response(
     let metacritic_score = metacritic_obj
         .and_then(|mc| mc.get("score"))
         .and_then(Value::as_u64)
-        .and_then(|s| u8::try_from(s).ok());
+        .and_then(|s| u8::try_from(s).ok())
+        .filter(|&s| s <= 100);
     let metacritic_url = metacritic_obj
         .and_then(|mc| mc.get("url"))
         .and_then(Value::as_str)
@@ -640,7 +641,8 @@ pub fn parse_appdetails_response(
             let discount = po
                 .get("discount_percent")
                 .and_then(Value::as_u64)
-                .and_then(|d| u8::try_from(d).ok());
+                .and_then(|d| u8::try_from(d).ok())
+                .filter(|&d| d <= 100);
             (final_formatted, initial_formatted, final_cents, discount)
         } else if is_free == Some(true) {
             (Some("무료".to_string()), None, Some(0), Some(0))
@@ -1382,6 +1384,81 @@ mod tests {
             parse_appdetails_response(9999999, not_found).expect("parse not found"),
             StoreMetacriticFetch::NotFound
         );
+
+        let out_of_range = r#"{
+            "620": {
+                "success": true,
+                "data": {
+                    "metacritic": {"score": 150, "url": "https://www.metacritic.com/game/pc/portal-2"},
+                    "price_overview": {
+                        "discount_percent": 150,
+                        "final": 1000,
+                        "final_formatted": "₩ 10"
+                    }
+                }
+            }
+        }"#;
+        match parse_appdetails_response(620, out_of_range).expect("parse out of range") {
+            StoreMetacriticFetch::Found {
+                metacritic_score,
+                discount_percent,
+                ..
+            } => {
+                assert_eq!(metacritic_score, None);
+                assert_eq!(discount_percent, None);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let boundary_100 = r#"{
+            "620": {
+                "success": true,
+                "data": {
+                    "metacritic": {"score": 100, "url": "https://www.metacritic.com/game/pc/portal-2"},
+                    "price_overview": {
+                        "discount_percent": 100,
+                        "final": 0,
+                        "final_formatted": "₩ 0"
+                    }
+                }
+            }
+        }"#;
+        match parse_appdetails_response(620, boundary_100).expect("parse boundary 100") {
+            StoreMetacriticFetch::Found {
+                metacritic_score,
+                discount_percent,
+                ..
+            } => {
+                assert_eq!(metacritic_score, Some(100));
+                assert_eq!(discount_percent, Some(100));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let boundary_101 = r#"{
+            "620": {
+                "success": true,
+                "data": {
+                    "metacritic": {"score": 101, "url": "https://www.metacritic.com/game/pc/portal-2"},
+                    "price_overview": {
+                        "discount_percent": 101,
+                        "final": 1000,
+                        "final_formatted": "₩ 10"
+                    }
+                }
+            }
+        }"#;
+        match parse_appdetails_response(620, boundary_101).expect("parse boundary 101") {
+            StoreMetacriticFetch::Found {
+                metacritic_score,
+                discount_percent,
+                ..
+            } => {
+                assert_eq!(metacritic_score, None);
+                assert_eq!(discount_percent, None);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

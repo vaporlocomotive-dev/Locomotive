@@ -1,4 +1,5 @@
 import { Award, Clock, Gamepad, History, Library } from 'lucide-react';
+import { formatUnderLimitLabel } from '../format';
 import type { BacklogCriteria, BacklogGame, BacklogStats, BucketFilter } from '../types';
 
 interface StatsBarProps {
@@ -42,10 +43,7 @@ export function StatsBar({
       ? `ring-2 ${color} border-transparent bg-slate-900`
       : 'border-slate-800 bg-slate-900/75 hover:border-slate-700';
 
-  const underLimitLabel =
-    criteria.max_playtime_mins === 60
-      ? '1시간 이하 (1~60분)'
-      : `${criteria.max_playtime_mins}분 이하 (1~${criteria.max_playtime_mins}분)`;
+  const underLimitLabel = formatUnderLimitLabel(criteria.max_playtime_mins);
   const dormantLabel =
     criteria.dormant_days === 365
       ? '1년 이상 미접속'
