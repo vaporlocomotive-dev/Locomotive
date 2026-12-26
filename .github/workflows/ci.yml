@@ -27,7 +27,7 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
-          FALLBACK_TOKEN: ${{ github.token }}
+          REPO_GH_TOKEN: ${{ secrets.REPO_RUNNER_CHECK_TOKEN }}
           ORG_NAME: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
         run: |
@@ -58,17 +58,23 @@ jobs:
           fi
 
           # Repo-level vivo-locomotive Windows runner for the optional Windows job.
-          TOKEN="${GH_TOKEN:-$FALLBACK_TOKEN}"
-          if [ -z "$TOKEN" ]; then
-            echo "::warning::No token available to query repository runners; skipping Windows self-hosted job."
+          # Note: GITHUB_TOKEN cannot be granted administration:read, so querying /repos/.../actions/runners
+          # requires a fine-grained PAT/App token with repo Administration:read (prefer REPO_RUNNER_CHECK_TOKEN,
+          # or grant that permission to RUNNER_CHECK_TOKEN).
+          REPO_TOKEN="${REPO_GH_TOKEN:-$GH_TOKEN}"
+          if [ -z "$REPO_TOKEN" ]; then
+            echo "::warning::No REPO_RUNNER_CHECK_TOKEN or RUNNER_CHECK_TOKEN available to query repository runners; skipping Windows self-hosted job."
             exit 0
           fi
-          if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+          repo_body=$(mktemp)
+          trap 'rm -f "$repo_body"' EXIT
+          http_code=$(curl -sS --connect-timeout 5 --max-time 15 \
+            -o "$repo_body" -w '%{http_code}' \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $TOKEN" \
-            "https://api.github.com/repos/${REPO}/actions/runners?per_page=100"); then
-            vivo=$(printf '%s' "$response" \
-              | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("self-hosted")) and ($l | index("windows")) and ($l | index("x64")) and ($l | index("vivo")) and ($l | index("locomotive"))))] | length' 2>/dev/null || echo 0)
+            -H "Authorization: Bearer $REPO_TOKEN" \
+            "https://api.github.com/repos/${REPO}/actions/runners?per_page=100" || true)
+          if [ "$http_code" = "200" ]; then
+            vivo=$(jq '[.runners[] | select(.status == "online" and ((.labels | map(.name | ascii_downcase)) as $l | ($l | index("self-hosted")) and ($l | index("windows")) and ($l | index("x64")) and ($l | index("vivo")) and ($l | index("locomotive"))))] | length' "$repo_body" 2>/dev/null || echo 0)
             echo "vivo-locomotive online runners: ${vivo:-0}"
             if [ "${vivo:-0}" -gt 0 ]; then
               echo 'vivo_available=true' >> "$GITHUB_OUTPUT"
@@ -76,7 +82,8 @@ jobs:
               echo "::notice::vivo-locomotive is offline or unavailable; skipping Windows self-hosted job."
             fi
           else
-            echo "::warning::Failed to query repository runners for ${REPO}; skipping Windows self-hosted job."
+            api_msg=$(jq -r '.message // empty' "$repo_body" 2>/dev/null | tr '\r\n' ' ' || true)
+            echo "::warning::Failed to query repository runners for ${REPO} (HTTP ${http_code:-000}${api_msg:+: $api_msg}); skipping Windows self-hosted job. Ensure REPO_RUNNER_CHECK_TOKEN (or RUNNER_CHECK_TOKEN) has Administration:read on ${REPO}."
           fi
 
   backend:
